@@ -9,6 +9,55 @@ from xbout.region import _get_topology
 from xhermes.selectors import selector_2d, selector_poloidal, selector_radial
 
 
+def species_metadata(ds):
+    """Discover species from resolved options and field metadata.
+
+    Total-energy models need not write individual species pressures. Prefer
+    configured masses and charges to conventions about field-name length.
+    """
+    options = ds.attrs.get("options")
+    names = []
+    charges = {}
+    if options is not None and "hermes" in options:
+        components = options["hermes"]["components"].strip(" ()\t").split(",")
+        for component in components:
+            name = component.strip()
+            if name in options and "AA" in options[name]:
+                names.append(name)
+                charges[name] = (
+                    options[name].evaluate_scalar("charge")
+                    if "charge" in options[name]
+                    else 0.0
+                )
+    for name, field in ds.data_vars.items():
+        species = field.attrs.get("species")
+        if species and species != "all ions":
+            if species not in names:
+                names.append(species)
+            if "charge" in field.attrs:
+                charges.setdefault(species, float(field.attrs["charge"]))
+        elif field.attrs.get("standard_name") in ("density", "pressure"):
+            species = name[1:]
+            if species not in names:
+                names.append(species)
+        elif options is None and name.startswith("P") and len(name) < 4:
+            # Legacy files without options or species attributes.
+            if name[1:] not in names:
+                names.append(name[1:])
+
+    def charge(name):
+        return charges.get(name, -1.0 if name == "e" else (1.0 if "+" in name else 0.0))
+
+    return {
+        "species": names,
+        "charged_species": [name for name in names if abs(charge(name)) > 1e-5],
+        "ion_species": [
+            name for name in names if name != "e" and abs(charge(name)) > 1e-5
+        ],
+        "neutral_species": [name for name in names if abs(charge(name)) <= 1e-5],
+    }
+
+
 def open_hermesdataset(
     datapath="./BOUT.dmp.*.nc",
     inputfilepath=None,
@@ -73,7 +122,9 @@ def open_hermesdataset(
 
     for varname in list(ds.data_vars) + list(ds.coords):
         da = ds[varname]
-        if len(da.dims) == 4:  # Time-evolving field
+        if "units" in da.attrs and "conversion" in da.attrs:
+            da.attrs.setdefault("units_type", "hermes")
+        if "t" in da.dims:  # Time-evolving field, including singleton geometries
             da.attrs["units_type"] = "hermes"
 
             # Check if data already has units and conversion attributes
@@ -175,9 +226,18 @@ def open_hermesdataset(
                 })
         else:
             # Coordinates
-            if varname == "dy":
+            if varname == "Bxy":
+                da.attrs.update({
+                    "units_type": "hermes",
+                    "units": "T",
+                    "conversion": Bnorm,
+                    "standard_name": "magnetic_field",
+                    "long_name": "Magnetic field magnitude",
+                })
+            elif varname == "dy":
                 # Poloidal cell angular width
                 da.attrs.update({
+                    "units_type": "hermes",
                     "units": "radian",
                     "conversion": 1,
                     "standard_name": "poloidal cell angular width",
@@ -332,14 +392,7 @@ def open_hermesdataset(
         ds.hermes.unnormalise()
 
     # Identify species before processing components that depend on ion_species.
-    meta["species"] = [
-        x.split("P")[1] for x in ds.data_vars if x.startswith("P") and len(x) < 4
-    ]
-    meta["charged_species"] = [x for x in meta["species"] if "e" in x or "+" in x]
-    meta["ion_species"] = [x for x in meta["species"] if "+" in x]
-    meta["neutral_species"] = list(
-        set(meta["species"]).difference(set(meta["charged_species"]))
-    )
+    meta.update(species_metadata(ds))
 
     if ds.attrs["options"] is not None:
         # Process options
@@ -383,7 +436,7 @@ def open_hermesdataset(
 
     # Add geometry related metadata
     meta["geometry_extracted"] = False
-    if num_dims == 1:
+    if num_dims == 1 and dims[0] == meta.get("bout_ydim", "y"):
         ds = ds.hermes.extract_1d_tokamak_geometry()
         meta["geometry_extracted"] = True
     elif ds.attrs.get("geometry") == "toroidal":
