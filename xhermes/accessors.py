@@ -165,7 +165,7 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         - Dataset with the new geometry
         """
 
-        ds = self.data.squeeze()
+        ds = self.data
         m = ds.metadata
 
         if m["geometry_extracted"]:
@@ -181,10 +181,10 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         # TODO: get rid of the below once xBOUT differentiates
         # between USN and LSN
         if "single-null" in m["topology"]:
-            if ds["Rxy"][0, m["jyseps1_1"]] < ds["Rxy"][0, m["jyseps2_2"]]:
+            if ds["R"][0, m["jyseps1_1"]] < ds["R"][0, m["jyseps2_2"]]:
                 m["topology"] = "lower-single-null"
 
-            if ds["Rxy"][0, m["jyseps1_1"]] > ds["Rxy"][0, m["jyseps2_2"]]:
+            if ds["R"][0, m["jyseps1_1"]] > ds["R"][0, m["jyseps2_2"]]:
                 m["topology"] = "upper-single-null"
 
         # Add theta index to coords so that both X and theta can be accessed index-wise
