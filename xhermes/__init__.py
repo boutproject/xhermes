@@ -1,5 +1,9 @@
 __all__ = [
     "open_hermesdataset",
+    "inventory",
+    "balance",
+    "table",
+    "plot_balance",
     "open",
     "HypnotoadGrid",
     "HermesDatasetAccessor",
@@ -14,6 +18,7 @@ __all__ = [
 ]
 from .accessors import HermesDataArrayAccessor, HermesDatasetAccessor
 from .load import HypnotoadGrid, open, open_hermesdataset
+from .balance import balance, inventory, plot_balance, table
 from .plotting import plot_grid, plot_selection
 from .selectors import (
     selector_2d,

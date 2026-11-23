@@ -14,6 +14,16 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
     def __init__(self, ds):
         super().__init__(ds)
 
+    def inventory(self):
+        from .balance import inventory
+
+        return inventory(self.data)
+
+    def balance(self, quantity="energy", **kwargs):
+        from .balance import balance
+
+        return balance(self.data, quantity, **kwargs)
+
     def select_region(
         self, radial_region=None, poloidal_region=None, custom_selection=None
     ):

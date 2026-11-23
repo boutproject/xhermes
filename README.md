@@ -1,5 +1,47 @@
 # xHermes
 
+## Particle and power balances (`total-energy` branch)
+
+```python
+import xhermes
+
+ds = xhermes.open("data", keep_xboundaries=False, keep_yboundaries=False)
+contents = ds.hermes.inventory()  # joules and ion particle counts
+power = ds.hermes.balance("energy")
+particles = ds.hermes.balance("particles_d+")
+print(xhermes.table(power))
+xhermes.plot_balance(power).savefig("power.pdf")
+```
+
+These routines use xBOUT's spatial midpoint integration and the saved total ion
+reservoir, including all ion kinetic energy. They add electron thermal and
+parallel kinetic energy. No finite-volume stencil or potential solve is
+reproduced in Python. MZ=1 and MZ>1 use the actual simulated toroidal extent;
+multiply contents and rates by `zperiod` to report a full torus.
+
+Hermes' `balance_*` outputs contain MPI-reduced scalar integrals of the
+production equation terms. Flux fields remain optional. Target flows come
+from the production parallel fluxes; additional sheath heat, drift transport
+and both species' electrical-power transport are accounted for separately.
+Four Y target channels are supported, with only present boundaries reported.
+`sheath_output` sums these channels; `radial_output` is the remaining transport.
+The energy reservoir includes Eion, Pe and evolved electron parallel momentum;
+closures without the electron momentum-work outputs report incomplete coverage.
+
+The returned dataset has content, input, outward transport, bulk terms, rate
+and residuals. `boundary_residual = input - output - rate` tests a balance
+using transport alone. `residual` also includes the net bulk equation terms,
+which can contain source conversions, internal work or discrete conservation
+defects. A small ledger residual does not establish physical conservation when
+`bulk` is nonzero. Component transport integrals are also included in the table.
+
+`derivative="auto"` uses saved RHS integrals when diagnostics provide every
+required reservoir; otherwise it differences the content history. Select
+`"rhs"` or `"difference"` explicitly to compare the two. Old files retain
+inventories and saved source inputs, but missing flux coverage is flagged and
+unknown powers/residuals are NaN. Load with `keep_yboundaries=False` and SI
+conversion enabled. The analysis routines never launch simulations.
+
 xHermes is a post-processing package for Hermes-3 in 1D, 2D and 3D which provides automatic conversion to SI units and many useful plotting routines.
 
 xHermes a wrapper around [xBOUT](https://github.com/boutproject/xBOUT) to provide [Hermes-3](https://github.com/bendudson/hermes-3) specific 
