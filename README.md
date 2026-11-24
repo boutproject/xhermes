@@ -24,16 +24,50 @@ production equation terms. Flux fields remain optional. Target flows come
 from the production parallel fluxes; additional sheath heat, drift transport
 and both species' electrical-power transport are accounted for separately.
 Four Y target channels are supported, with only present boundaries reported.
-`sheath_output` sums these channels; `radial_output` is the remaining transport.
+`sheath_output` sums these channels, including ion/electron parallel electrical
+power; `sheath_electric_*` shows the electrical part of each target's total when
+the dump provides it. `remaining_output` is the remaining transport integral,
+including `out_electric_perpendicular` and any volume defects in the transport
+operators. Electrical subtotals are already included in `out_electric`.
+`radial_polarisation_inner` and `radial_polarisation_outer` are the signed
+powers through the physical X boundaries; positive means outward. These are
+saved as scalars regardless of diagnostics. Older diagnosed dumps can use
+their saved production current faces and energy weights when X guards are
+retained; otherwise the two powers are NaN.
 The energy reservoir includes Eion, Pe and evolved electron parallel momentum;
 closures without the electron momentum-work outputs report incomplete coverage.
 
 The returned dataset has content, input, outward transport, bulk terms, rate
-and residuals. `boundary_residual = input - output - rate` tests a balance
+and residuals. The energy table starts with `input_power`, `output_power`,
+`content_rate` and `power_imbalance = input_power - output_power - content_rate`.
+These are the dataset's `input`, `output`, `rate` and `boundary_residual`; the
+latter excludes bulk work so conservation defects remain visible. Next come
+`input_ion` (external heating) and `input_electron` (1.5 times the pressure
+source), radial and sheath powers, other transport, and the bulk breakdown.
+Redundant RHS rows are omitted when saved RHS integrals supply the content rate.
+`boundary_residual = input - output - rate` tests a balance
 using transport alone. `residual` also includes the net bulk equation terms,
 which can contain source conversions, internal work or discrete conservation
 defects. A small ledger residual does not establish physical conservation when
 `bulk` is nonzero. Component transport integrals are also included in the table.
+The `bulk_*` entries sum to `bulk`. Transport reclassification adds back losses
+already contained in species sources or kinetic work and listed under output,
+so they are counted once. The numerical-heating entry is the applied electron
+parallel correction. With diagnostics, `electron_numerical_heat_available`
+also shows the calculated correction, including sheath momentum-flux terms,
+even when heating is disabled. This signed correction can be negative.
+Diagnosed outputs also give `parallel_electric_mismatch` and
+`diamagnetic_electric_mismatch`: the sums of electrical work and its reported
+transport, which should cancel in a compatible discretisation. These can
+contain boundary product-rule differences and are not necessarily volume
+energy leaks. `polarisation_electron_density_work` is the electron kinetic
+term inherited from the polarisation contribution to the ion density rate.
+These diagnostic subsets are already included in `bulk`.
+The electron parallel electrical output uses the cross-product sheath flux
+implied by the existing centred force/current operators. This corrects the
+boundary accounting without changing the equations; it is distinct from the
+product of midpoint potential and midpoint current. Older dumps retain their
+original electrical-power accounting.
 
 `derivative="auto"` uses saved RHS integrals when diagnostics provide every
 required reservoir; otherwise it differences the content history. Select
@@ -41,6 +75,8 @@ required reservoir; otherwise it differences the content history. Select
 inventories and saved source inputs, but missing flux coverage is flagged and
 unknown powers/residuals are NaN. Load with `keep_yboundaries=False` and SI
 conversion enabled. The analysis routines never launch simulations.
+One output record is sufficient for a saved-RHS balance; differencing requires
+at least two records.
 
 xHermes is a post-processing package for Hermes-3 in 1D, 2D and 3D which provides automatic conversion to SI units and many useful plotting routines.
 

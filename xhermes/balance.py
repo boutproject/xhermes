@@ -88,6 +88,42 @@ def _terms(ds):
     return terms
 
 
+def _polarisation_radial(ds, terms, zero):
+    # Older diagnosed dumps contain the production current and energy weights.
+    # Their inner face is in an X guard; no operator is reconstructed here.
+    mxg = ds.metadata.get("MXG", 0)
+    xdim = ds.metadata["bout_xdim"]
+    options = ds.attrs.get("options")
+    periodic = (
+        options is not None
+        and "mesh" in options
+        and "periodicX" in options["mesh"]
+        and options["mesh"].evaluate_scalar("periodicX")
+    )
+    have_faces = (
+        ds.metadata.get("keep_xboundaries", True)
+        and mxg > 0
+        and "polarisation_flux_x" in ds
+        and "polarisation_wall_energy_weight" in ds
+    )
+    values = {}
+    for side, sign, index in (("inner", -1, mxg - 1), ("outer", 1, -mxg - 1)):
+        term = "radial_polarisation_" + side
+        if ("ion_energy", term) in terms:
+            value = terms["ion_energy", term]
+        elif periodic:
+            value = zero
+        elif have_faces:
+            flow = (ds.polarisation_flux_x * ds.polarisation_wall_energy_weight).isel(
+                {xdim: index}, drop=True
+            )
+            value = sign * flow.sum([dim for dim in flow.dims if dim != "t"])
+        else:
+            value = xr.full_like(zero, np.nan)
+        values[term] = value + zero
+    return values
+
+
 def balance(ds, quantity="energy", *, derivative="auto"):
     """Input, outward transport, bulk work and content rate as time series.
 
@@ -100,13 +136,13 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     if derivative not in ("auto", "difference", "rhs"):
         raise ValueError("derivative must be auto, difference or rhs")
     content = inventory(ds)[quantity].compute()
-    if content.sizes["t"] < 2 or bool((content.t.diff("t") <= 0).any()):
-        raise ValueError(
-            "Balances require at least two strictly increasing output times"
-        )
+    if bool((content.t.diff("t") <= 0).any()):
+        raise ValueError("Balances require strictly increasing output times")
     terms = _terms(ds)
     zero = xr.zeros_like(content)
     missing = []
+    inputs = {}
+    bulk_parts = {}
 
     def get(q, term):
         if (q, term) not in terms:
@@ -141,42 +177,48 @@ def balance(ds, quantity="energy", *, derivative="auto"):
         quantities = [quantity]
     elif quantity == "energy":
         quantities = ["ion_energy", "thermal_e"]
-        incoming = sum(get(q, "input") for q in quantities)
+        inputs = {
+            "input_ion": get("ion_energy", "input"),
+            "input_electron": get("thermal_e", "input"),
+        }
+        incoming = sum(inputs.values())
         outgoing = zero + sum(
             value
             for (q, term), value in terms.items()
             if q in quantities and term.startswith("out_")
         )
-        bulk = get("ion_energy", "sources") + get("ion_energy", "electron_work")
-        bulk += (
-            get("thermal_e", "sources")
-            + get("thermal_e", "pressure_work")
-            + get("thermal_e", "numerical_heat")
-        )
         # The electron kinetic reservoir receives momentum work and the
         # charge-weighted density-rate contribution from evolved densities.
-        bulk += get("kinetic_e", "momentum_work") + get("kinetic_e", "density_work")
-        bulk += get("thermal_e", "out_electric")
-        bulk += sum(
-            value
-            for (q, term), value in terms.items()
-            if q in quantities
-            and term in ("out_diamagnetic", "out_classical", "out_conduction")
-        )
+        bulk_parts = {
+            "bulk_sources": get("ion_energy", "sources") + get("thermal_e", "sources"),
+            "bulk_electron_exchange": get("ion_energy", "electron_work"),
+            "bulk_pressure_work": get("thermal_e", "pressure_work"),
+            "bulk_electron_kinetic": get("kinetic_e", "momentum_work")
+            + get("kinetic_e", "density_work"),
+            "bulk_numerical_heat": get("thermal_e", "numerical_heat"),
+            "bulk_transport_reclassification": get("thermal_e", "out_electric")
+            + sum(
+                value
+                for (q, term), value in terms.items()
+                if q in quantities
+                and term in ("out_diamagnetic", "out_classical", "out_conduction")
+            ),
+        }
         kinetic_out = sum(
             value
             for (q, term), value in terms.items()
             if q == "kinetic_e" and term.startswith("target_")
         )
         outgoing += kinetic_out
-        bulk += kinetic_out
         heat = sum(
             value
             for (q, term), value in terms.items()
             if q.startswith("thermal_") and term.startswith("heat_")
         )
         outgoing += heat
-        bulk += heat  # Remove sheath losses already included in species sources.
+        # These losses already occur in species sources or kinetic work.
+        bulk_parts["bulk_transport_reclassification"] += kinetic_out + heat
+        bulk = sum(bulk_parts.values())
         rhs = None
         rhs_terms = [(q, "rhs") for q in quantities] + [
             ("kinetic_e", "momentum_work"),
@@ -213,6 +255,8 @@ def balance(ds, quantity="energy", *, derivative="auto"):
             "Saved RHS coverage is incomplete; use derivative='difference'"
         )
     use_rhs = rhs is not None and derivative != "difference"
+    if not use_rhs and content.sizes["t"] < 2:
+        raise ValueError("Differencing requires at least two output times")
     rate = (
         rhs
         if use_rhs
@@ -221,8 +265,10 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     result = xr.Dataset({
         "content": content,
         "input": incoming,
+        **inputs,
         "output": outgoing,
         "bulk": bulk,
+        **bulk_parts,
         "rate": rate,
     })
     result["boundary_residual"] = incoming - outgoing - rate
@@ -230,11 +276,16 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     if missing:
         result["residual"] = xr.full_like(content, np.nan)
         result["boundary_residual"] = xr.full_like(content, np.nan)
+    target_quantities = quantities + (
+        ["kinetic_e", "electrical"] if quantity == "energy" else []
+    )
     for q, term in terms:
-        if (
-            q in quantities or quantity == "energy" and q == "kinetic_e"
-        ) and term.startswith("target_"):
+        if q in target_quantities and term.startswith("target_"):
             result[term] = result.get(term, zero) + terms[q, term]
+            if q == "electrical":
+                result["sheath_electric_" + term.removeprefix("target_")] = terms[
+                    q, term
+                ]
         elif (
             quantity == "energy"
             and q.startswith("thermal_")
@@ -249,11 +300,12 @@ def balance(ds, quantity="energy", *, derivative="auto"):
             present = zero + sum(
                 value
                 for (q, term), value in terms.items()
-                if (q in quantities or quantity == "energy" and q == "kinetic_e")
-                and term == "present_" + side
+                if q in target_quantities and term == "present_" + side
             )
             if not bool((present > 0).any().compute()):
-                result = result.drop_vars(name)
+                result = result.drop_vars(
+                    [name, "sheath_electric_" + side], errors="ignore"
+                )
     for term in sorted({
         term for q, term in terms if q in quantities and term.startswith("out_")
     }):
@@ -265,7 +317,33 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     targets = [name for name in result if name.startswith("target_")]
     if targets:
         result["sheath_output"] = sum(result[name] for name in targets)
-        result["radial_output"] = outgoing - result.sheath_output
+        result["remaining_output"] = outgoing - result.sheath_output
+    if quantity == "energy":
+        result.update(_polarisation_radial(ds, terms, zero))
+        if ("electrical", "perpendicular") in terms:
+            result["out_electric_perpendicular"] = terms["electrical", "perpendicular"]
+        for name, keys in {
+            "parallel_electric_mismatch": (
+                ("ion_energy", "electron_parallel_work"),
+                ("kinetic_e", "electric_work"),
+                ("thermal_e", "parallel_electric_transport"),
+            ),
+            "diamagnetic_electric_mismatch": (
+                ("ion_energy", "electron_diamagnetic_work"),
+                ("thermal_e", "diamagnetic_electric_work"),
+                ("thermal_e", "diamagnetic_electric_transport"),
+            ),
+        }.items():
+            if all(key in terms for key in keys):
+                result[name] = sum(terms[key] for key in keys)
+        if ("kinetic_e", "polarisation_density_work") in terms:
+            result["polarisation_electron_density_work"] = terms[
+                "kinetic_e", "polarisation_density_work"
+            ]
+        if ("thermal_e", "numerical_heat_available") in terms:
+            result["electron_numerical_heat_available"] = terms[
+                "thermal_e", "numerical_heat_available"
+            ]
     if rhs is not None:
         result["rhs"] = rhs
         result["rhs_residual"] = incoming - outgoing + bulk - rhs
@@ -287,10 +365,41 @@ def balance(ds, quantity="energy", *, derivative="auto"):
 
 
 def table(result, *, time=-1):
-    """A pandas table of the selected record (default: last output)."""
+    """A selected-record table; energy lists the power balance before diagnostics.
+
+    ``power_imbalance = input_power - output_power - content_rate`` excludes
+    bulk work, so conservation defects remain visible rather than cancelling.
+    """
     data = result.isel(t=time).drop_vars("t", errors="ignore")
+    if result.attrs["quantity"] == "energy":
+        if result.attrs["derivative"] == "rhs":
+            data = data.drop_vars(["rhs", "rhs_residual"], errors="ignore")
+        first = ["input", "output", "rate", "boundary_residual"]
+        first += [name for name in data if name.startswith("input_")]
+        first += [name for name in data if name.startswith("radial_")]
+        first += ["sheath_output"] if "sheath_output" in data else []
+        first += [
+            name for name in data if name.startswith(("target_", "sheath_electric_"))
+        ]
+        first += ["remaining_output"] if "remaining_output" in data else []
+        first += sorted(name for name in data if name.startswith("out_"))
+        bulk = [name for name in data if name.startswith("bulk")]
+        bulk += [
+            name for name in data if name.endswith(("_work", "_mismatch", "_available"))
+        ]
+        other = [name for name in data if name not in first + bulk]
+        data = data[first + other + bulk]
     frame = data.to_array("term").to_series().to_frame("value")
     frame["units"] = [result[name].attrs["units"] for name in frame.index]
+    if result.attrs["quantity"] == "energy":
+        frame = frame.rename(
+            index={
+                "input": "input_power",
+                "output": "output_power",
+                "rate": "content_rate",
+                "boundary_residual": "power_imbalance",
+            }
+        )
     return frame
 
 
@@ -299,16 +408,19 @@ def plot_balance(result):
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(4, 1, sharex=True, figsize=(7, 9), constrained_layout=True)
-    result.content.plot(ax=axes[0])
+    marker = "o" if result.sizes["t"] == 1 else None
+    result.content.plot.line(ax=axes[0], marker=marker)
     for name in ("input", "output", "rate", "bulk"):
-        result[name].plot(ax=axes[1], label=name)
+        result[name].plot.line(ax=axes[1], label=name, marker=marker)
     axes[1].legend()
     axes[1].set_ylabel(f"Rate [{result.input.attrs['units']}]")
     for name in ("boundary_residual", "residual"):
-        result[name].plot(ax=axes[3], label=name)
+        result[name].plot.line(ax=axes[3], label=name, marker=marker)
     for name in result:
         if name.startswith("target_"):
-            result[name].plot(ax=axes[2], label=name.removeprefix("target_"))
+            result[name].plot.line(
+                ax=axes[2], label=name.removeprefix("target_"), marker=marker
+            )
     if axes[2].lines:
         axes[2].legend()
     axes[2].set_ylabel(result.input.attrs["units"])

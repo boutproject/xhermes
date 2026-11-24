@@ -63,6 +63,8 @@ def dataset(mz=1, targets=2, diagnose=True):
             out_electric=1,
             out_parallel=4,
             out_polarisation=1,
+            radial_polarisation_inner=0.6,
+            radial_polarisation_outer=0.4,
             sources=0,
             electron_work=0,
             rhs=3,
@@ -120,8 +122,29 @@ def test_particle_and_power_balance(mz, targets):
         assert result.attrs["coverage"] == "complete"
         assert result.attrs["derivative"] == "rhs"
         assert_allclose(result.input, incoming)
+        if quantity == "energy":
+            assert_allclose(result.input_ion, 10)
+            assert_allclose(result.input_electron, 8)
+            frame = table(result)
+            assert list(frame.index[:6]) == [
+                "input_power",
+                "output_power",
+                "content_rate",
+                "power_imbalance",
+                "input_ion",
+                "input_electron",
+            ]
+            assert_allclose(frame.loc["power_imbalance", "value"], 0)
+            assert_allclose(
+                frame.loc[["input_ion", "input_electron"], "value"], [10, 8]
+            )
+            assert (frame.loc[["input_ion", "input_electron"], "units"] == "W").all()
+            assert_allclose(result.radial_polarisation_inner, 0.6)
+            assert_allclose(result.radial_polarisation_outer, 0.4)
+            assert_allclose(result.bulk_sources, -6)
+            assert_allclose(result.bulk_transport_reclassification, 6)
         assert_allclose(result.output, outgoing)
-        assert_allclose(result.sheath_output + result.radial_output, result.output)
+        assert_allclose(result.sheath_output + result.remaining_output, result.output)
         assert_allclose(result.bulk, 0)
         assert_allclose(result.residual, 0, atol=1e-13)
         assert len([name for name in result if name.startswith("target_")]) == targets
@@ -159,3 +182,82 @@ def test_partial_rhs_coverage_falls_back_to_differences():
     assert balance(ds).attrs["derivative"] == "difference"
     with pytest.raises(ValueError, match="RHS coverage is incomplete"):
         balance(ds, derivative="rhs")
+
+
+def test_single_saved_state_can_use_rhs():
+    ds = dataset().isel(t=[-1])
+    assert_allclose(balance(ds).residual, 0, atol=1e-13)
+    with pytest.raises(ValueError, match="Differencing requires"):
+        balance(ds, derivative="difference")
+
+
+def test_electrical_work_diagnostics_do_not_change_the_balance():
+    ds = dataset()
+    for quantity, term, value in (
+        ("ion_energy", "electron_parallel_work", -3),
+        ("kinetic_e", "electric_work", 1),
+        ("thermal_e", "parallel_electric_transport", 1.5),
+    ):
+        ds[quantity + "_" + term] = xr.full_like(
+            ds.ion_energy_input, value
+        ).assign_attrs(balance_quantity=quantity, balance_term=term)
+    result = balance(ds)
+    assert_allclose(result.parallel_electric_mismatch, -0.5)
+    assert_allclose(result.output, 16)
+    assert_allclose(result.residual, 0, atol=1e-13)
+
+
+@pytest.mark.parametrize("targets", [2, 4])
+def test_sheath_electrical_power_is_counted_once(targets):
+    ds = dataset(targets=targets)
+    for index, side in enumerate((
+        "lower_y",
+        "upper_y",
+        "lower_y_inner",
+        "upper_y_inner",
+    )):
+        ds["electrical_target_" + side] = xr.full_like(
+            ds.ion_energy_input, 1 / targets if index < targets else 0
+        ).assign_attrs(balance_quantity="electrical", balance_term="target_" + side)
+    ds["electrical_perpendicular"] = xr.full_like(ds.ion_energy_input, 2).assign_attrs(
+        balance_quantity="electrical", balance_term="perpendicular"
+    )
+    ds["ion_energy_out_electric"] = xr.full_like(ds.ion_energy_out_electric, 3)
+    # An unbalanced bulk source changes the content rate, not external input.
+    ds["ion_energy_sources"] = xr.full_like(ds.ion_energy_sources, 5.68e3)
+    ds["ion_energy_rhs"] = xr.full_like(ds.ion_energy_rhs, 3 + 5.68e3 - 2)
+    result = balance(ds)
+    assert_allclose(result.output, 18)
+    assert_allclose(result.sheath_output, 13)
+    assert_allclose(result.remaining_output, 5)
+    assert_allclose(result.out_electric_perpendicular, 2)
+    assert_allclose(result.sheath_electric_lower_y, 1 / targets)
+    assert_allclose(result.target_lower_y, 13 / targets)
+    assert (
+        len([name for name in result if name.startswith("sheath_electric_")]) == targets
+    )
+    # The power imbalance must expose bulk work even when the ledger closes.
+    frame = table(result)
+    assert_allclose(frame.loc["power_imbalance", "value"], -5.68e3)
+    assert_allclose(frame.loc["residual", "value"], 0)
+    assert frame.index.get_loc("sheath_output") < frame.index.get_loc("bulk")
+
+
+@pytest.mark.parametrize("mz", [1, 4])
+def test_radial_powers_from_saved_production_faces(mz):
+    ds = dataset(mz).drop_vars([
+        "ion_energy_radial_polarisation_inner",
+        "ion_energy_radial_polarisation_outer",
+    ])
+    ds = ds.reindex(x=[-1, 0, 1, 2], fill_value=1e9)
+    ds.attrs["metadata"] = {**ds.metadata, "MXG": 1, "keep_xboundaries": True}
+    flow = np.zeros((len(ds.t), 4, 3, mz))
+    flow[:, 0, :, :] = -0.6 / (3 * mz)
+    flow[:, 2, :, :] = 0.4 / (3 * mz)
+    ds["polarisation_flux_x"] = xr.DataArray(flow, dims=("t", "x", "y", "z"))
+    ds["polarisation_wall_energy_weight"] = xr.ones_like(ds.polarisation_flux_x)
+    result = balance(ds)
+    assert_allclose(result.radial_polarisation_inner, 0.6)
+    assert_allclose(result.radial_polarisation_outer, 0.4)
+    assert_allclose(result.output, 16)
+    assert_allclose(result.residual, 0, atol=1e-13)
