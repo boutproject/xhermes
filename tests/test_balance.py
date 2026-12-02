@@ -261,3 +261,32 @@ def test_radial_powers_from_saved_production_faces(mz):
     assert_allclose(result.radial_polarisation_outer, 0.4)
     assert_allclose(result.output, 16)
     assert_allclose(result.residual, 0, atol=1e-13)
+
+
+@pytest.mark.parametrize("legacy_inner", [False, True])
+def test_radial_powers_from_regional_ledgers(legacy_inner):
+    ds = dataset(diagnose=False)
+    if legacy_inner:
+        # Regional ledgers take precedence over a conflicting legacy total.
+        ds["ion_energy_radial_polarisation_inner"] = xr.full_like(
+            ds.ion_energy_radial_polarisation_inner, 123
+        )
+    else:
+        ds = ds.drop_vars("ion_energy_radial_polarisation_inner")
+    for side, value in (("core", 0.8), ("pf", -0.2)):
+        term = "radial_polarisation_" + side
+        ds["ion_energy_" + term] = xr.full_like(
+            ds.ion_energy_input, value
+        ).assign_attrs(balance_quantity="ion_energy", balance_term=term)
+    result = balance(ds)
+    assert result.attrs["derivative"] == "difference"
+    assert_allclose(result.radial_polarisation_core, 0.8)
+    assert_allclose(result.radial_polarisation_pf, -0.2)
+    assert_allclose(result.radial_polarisation_inner, 0.6)
+    assert_allclose(result.radial_polarisation_outer, 0.4)
+    assert_allclose(result.output, 16)
+    assert_allclose(result.residual, 0, atol=1e-13)
+    frame = table(result)
+    assert_allclose(frame.loc["radial_polarisation_core", "value"], 0.8)
+    assert_allclose(frame.loc["radial_polarisation_pf", "value"], -0.2)
+    assert frame.loc["radial_polarisation_pf", "units"] == "W"

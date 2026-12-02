@@ -107,8 +107,19 @@ def _polarisation_radial(ds, terms, zero):
         and "polarisation_wall_energy_weight" in ds
     )
     values = {}
+    for side in ("core", "pf"):
+        term = "radial_polarisation_" + side
+        if ("ion_energy", term) in terms:
+            values[term] = terms["ion_energy", term] + zero
+    # Prefer the regional ledgers; inner remains a compatibility total.
+    if "radial_polarisation_core" in values and "radial_polarisation_pf" in values:
+        values["radial_polarisation_inner"] = (
+            values["radial_polarisation_core"] + values["radial_polarisation_pf"]
+        )
     for side, sign, index in (("inner", -1, mxg - 1), ("outer", 1, -mxg - 1)):
         term = "radial_polarisation_" + side
+        if term in values:
+            continue
         if ("ion_energy", term) in terms:
             value = terms["ion_energy", term]
         elif periodic:
@@ -132,6 +143,9 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     ``derivative`` is 'auto', 'difference' or 'rhs'; auto uses saved RHS
     integrals only when all required reservoirs have them. Older dumps report
     missing coverage and NaN residuals rather than infer missing fluxes.
+
+    When core and private-flux radial powers are supplied, inner is their sum.
+    These regional diagnostics do not add to total output power.
     """
     if derivative not in ("auto", "difference", "rhs"):
         raise ValueError("derivative must be auto, difference or rhs")
