@@ -6,7 +6,7 @@ import xarray as xr
 from numpy.testing import assert_allclose
 from test_balance import dataset
 
-from xhermes import inventory, perpendicular_energy
+from xhermes import inventory, perpendicular_energy, pressure_potential
 from xhermes.balance import _kinetic, _target_outputs, _terms
 from xhermes.power_balance import interval_balance
 
@@ -86,6 +86,37 @@ def test_inventory_preserves_stored_energy_and_floor_defect():
     )
     assert_allclose(result.ion_pressure_thermal, 0)
     assert float(abs(result.ion_reconstruction_error).max()) > 0
+
+
+def test_pressure_inventory_matches_energy_form_and_retains_recovery_defect():
+    ds = kinetic_dataset()
+    ds.options["evolve_vorticity_ion_energy:core_psi_wall"] = "neumann"
+    ds.options["vorticity:average_atomic_mass"] = 2
+    pnorm = ds.Eion.attrs["conversion"]
+    pressure = (pnorm * ds.Tion * ds["Nd+"]).assign_attrs(
+        units_type="SI", conversion=pnorm
+    )
+    ds["Eion"] = (1.5 * pressure + perpendicular_energy(ds)).assign_attrs(ds.Eion.attrs)
+    native = inventory(ds, split_ions=True)
+    evolved_pressure = ds.drop_vars(["Eion", "Tion"]).assign({"Pd+": pressure})
+    reconstructed = inventory(evolved_pressure, split_ions=True)
+    for name in ("ion_pressure_thermal", "ion_perpendicular", "ion_energy", "energy"):
+        assert_allclose(reconstructed[name], native[name], atol=1e-28)
+    assert_allclose(native.ion_reconstruction_error, 0, atol=1e-28)
+    # Temperature is not normally saved by evolve_pressure. Recover the same
+    # N*T state from raw P using its soft density floor, and retain the defect.
+    evolved_pressure["Nd+"] = (1e-8 * evolved_pressure["Nd+"]).assign_attrs(
+        ds["Nd+"].attrs
+    )
+    recovered = inventory(evolved_pressure, split_ions=True)
+    fraction = 1e-8 / (1e-8 + 1e-7 * np.exp(-0.1))
+    assert_allclose(
+        recovered.ion_pressure_thermal, fraction * reconstructed.ion_pressure_thermal
+    )
+    assert float(recovered.ion_pressure_recovery_error.max()) < 0
+    assert_allclose(
+        pressure_potential(evolved_pressure), fraction * pressure_potential(ds)
+    )
 
 
 @pytest.mark.parametrize("targets", [2, 4])

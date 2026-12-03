@@ -47,18 +47,23 @@ def inventory(ds, *, split_ions=None):
     Eion already includes all ion kinetic energy. With phi, Tion and X guards,
     also reconstruct ion kinetic energies and the unfloored thermal remainder.
     Set split_ions=True to require this decomposition, or False to skip it.
+    Without Eion, require kinetic reconstruction and assemble ion energy from
+    recovered pressure and kinetic energies. ion_pressure_thermal always uses
+    recovered N*T, while ion_thermal retains the Eion remainder when available.
     Load with SI conversion enabled and keep_yboundaries=False.
     The toroidal extent is that of the simulation, including when MZ=1.
     """
     full = ds
     ds = _domain(ds)
-    if ds.Eion.attrs.get("units_type") != "SI":
+    native = "Eion" in ds
+    if ds["Eion" if native else "Pe"].attrs.get("units_type") != "SI":
         raise ValueError("Load with unnormalise=True to obtain SI balances")
     species = species_metadata(ds)
     values = {
-        "ion_energy": _integral(ds, ds.Eion),
         "electron_thermal": _integral(ds, 1.5 * ds.Pe),
     }
+    if native:
+        values["ion_energy"] = _integral(ds, ds.Eion)
     for ion in species["ion_species"]:
         values["particles_" + ion] = _integral(ds, ds["N" + ion])
     kinetic = [
@@ -70,18 +75,19 @@ def inventory(ds, *, split_ions=None):
     values["electron_parallel"] = (
         sum(kinetic) if kinetic else _integral(ds, _kinetic(ds, "e"))
     )
-    values["energy"] = (
-        values["ion_energy"] + values["electron_thermal"] + values["electron_parallel"]
-    )
     if split_ions is None:
         split_ions = (
             "phi" in full
-            and "Tion" in full
+            and ("Tion" in full or not native)
             and full.metadata.get("keep_xboundaries", True)
             and full.metadata.get("MXG", 0) > 0
         )
+    if not native and not split_ions:
+        raise ValueError(
+            "Pressure-form total energy requires kinetic reconstruction with X guards"
+        )
     if split_ions:
-        from .energy import perpendicular_energy
+        from .energy import _ion_pressure, perpendicular_energy
 
         values["ion_parallel"] = sum(
             _integral(ds, _kinetic(ds, ion)) for ion in species["ion_species"]
@@ -91,31 +97,42 @@ def inventory(ds, *, split_ions=None):
         values["ion_perpendicular"] = _integral(
             ds, perpendicular_energy(full).isel({x: slice(mxg, -mxg)})
         )
-        values["ion_thermal"] = (
-            values["ion_energy"] - values["ion_parallel"] - values["ion_perpendicular"]
-        )
-        pressure = sum(
-            ds["P" + ion]
-            if "P" + ion in ds
-            else full.Eion.attrs["conversion"]
-            / (ds.metadata["Nnorm"] * ds.metadata["Tnorm"])
-            * ds.Tion
-            * ds["N" + ion].clip(min=0)
-            for ion in species["ion_species"]
-        )
+        pnorm = full["Eion" if native else "Pe"].attrs["conversion"]
+        pressure = pnorm * sum(_ion_pressure(ds, ion) for ion in species["ion_species"])
         values["ion_pressure_thermal"] = _integral(ds, 1.5 * pressure)
+        if all("P" + ion in ds for ion in species["ion_species"]):
+            raw = sum(ds["P" + ion] for ion in species["ion_species"])
+            values["ion_pressure_recovery_error"] = _integral(
+                ds, 1.5 * (pressure - raw)
+            )
         values["ion_reassembled"] = (
             values["ion_pressure_thermal"]
             + values["ion_parallel"]
             + values["ion_perpendicular"]
         )
-        values["ion_reconstruction_error"] = (
-            values["ion_reassembled"] - values["ion_energy"]
-        )
+        if native:
+            values["ion_reconstruction_error"] = (
+                values["ion_reassembled"] - values["ion_energy"]
+            )
+            values["ion_thermal"] = (
+                values["ion_energy"]
+                - values["ion_parallel"]
+                - values["ion_perpendicular"]
+            )
+        else:
+            values["ion_energy"] = values["ion_reassembled"]
+            values["ion_thermal"] = values["ion_pressure_thermal"]
+    values["energy"] = (
+        values["ion_energy"] + values["electron_thermal"] + values["electron_parallel"]
+    )
     result = xr.Dataset(values)
     for name, field in result.items():
         field.attrs = {"units": "particles" if name.startswith("particles_") else "J"}
-    result.attrs = {"domain": "simulated", "zperiod": ds.metadata.get("zperiod", 1)}
+    result.attrs = {
+        "domain": "simulated",
+        "zperiod": ds.metadata.get("zperiod", 1),
+        "formulation": "ion-energy" if native else "ion-pressure",
+    }
     return result
 
 

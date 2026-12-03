@@ -14,6 +14,25 @@ def _normalised(ds, name):
     return field
 
 
+def _ion_options(ds):
+    section = "evolve_vorticity_ion_energy" if "Eion" in ds else "vorticity"
+    return ds.options[section]
+
+
+def _ion_pressure(ds, species):
+    """Recovered ion pressure in normalized units, including density floors."""
+    n = _normalised(ds, "N" + species).clip(min=0)
+    temperature = "Tion" if "Eion" in ds else "T" + species
+    if temperature in ds:
+        return n * _normalised(ds, temperature)
+    options = ds.options[species]
+    floor = (
+        options.evaluate_scalar("density_floor") if "density_floor" in options else 1e-7
+    )
+    limited = n + floor * np.exp(-n / floor)
+    return n * _normalised(ds, "P" + species).clip(min=0) / limited
+
+
 def _core_indices(ds):
     """Physical core Y indices from xBOUT's guard-adjusted topology metadata."""
     m = ds.metadata
@@ -34,7 +53,9 @@ def _core_indices(ds):
 def pressure_potential(ds):
     """Reconstruct psi in dataset potential units, including physical X guards.
 
-    Tion is the recovered common temperature, even when pressure is floored.
+    Use Tion for total energy, or recovered species temperatures for pressure
+    evolution. If temperatures are not saved, reconstruct the recovered
+    pressure from P/N using the production pressure and density floors.
     Only adjacent physical densities enter the wall guard reconstruction.
     """
     x, y, z = (ds.metadata["bout_" + dim + "dim"] for dim in "xyz")
@@ -45,15 +66,16 @@ def pressure_potential(ds):
         )
     if ds.metadata.get("keep_yboundaries", False):
         raise ValueError("Reconstruct kinetic energy with keep_yboundaries=False")
-    options = ds.options["evolve_vorticity_ion_energy"]
+    options = _ion_options(ds)
     abar = options.evaluate_scalar("average_atomic_mass")
-    weighted_density = sum(
+    psi = sum(
         ds.options[s].evaluate_scalar("AA")
         / ds.options[s].evaluate_scalar("charge")
-        * _normalised(ds, "N" + s).clip(min=0)
+        * _ion_pressure(ds, s)
+        / abar
         for s in species_metadata(ds)["ion_species"]
     )
-    psi = (_normalised(ds, "Tion") * weighted_density / abar).copy(deep=True)
+    psi = psi.copy(deep=True)
     # Array assignment avoids coordinate alignment between cell and guard rows.
     dims = psi.dims
     psi = psi.transpose(..., x, y, z)
@@ -104,8 +126,8 @@ def perpendicular_energy(ds, potential=None, *, average_atomic_mass=None):
     Uses arithmetic face/corner averages, nonuniform widths and g13, periodic
     Z and saved X-wall gradients. Physical guards are zero in the result.
     Load the full domain with SI units, X guards retained and Y guards removed.
-    average_atomic_mass defaults to the ion-energy component's coefficient;
-    supply it explicitly to compare with a pressure/vorticity dataset.
+    average_atomic_mass defaults to the ion-energy or vorticity component's
+    coefficient. The default phi+psi uses ion pressure only in both forms.
     """
     x, y, z = (ds.metadata["bout_" + dim + "dim"] for dim in "xyz")
     mxg = ds.metadata.get("MXG", 0)
@@ -128,9 +150,7 @@ def perpendicular_energy(ds, potential=None, *, average_atomic_mass=None):
     j, dx, dy, dz = (metric(name) for name in ("J", "dx", "dy", "dz"))
     g11, g33, g13 = (metric(name) for name in ("g11", "g33", "g13"))
     if average_atomic_mass is None:
-        average_atomic_mass = ds.options["evolve_vorticity_ion_energy"].evaluate_scalar(
-            "average_atomic_mass"
-        )
+        average_atomic_mass = _ion_options(ds).evaluate_scalar("average_atomic_mass")
     a = average_atomic_mass / metric("Bxy") ** 2
 
     def xp(v):
