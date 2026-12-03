@@ -475,7 +475,8 @@ def open(
     ----------
 
     path : string
-        A directory containing BOUT.dmp.* files and a BOUT.settings file
+        A directory containing BOUT.dmp.* files and BOUT.inp or BOUT.settings.
+        An explicit inputfilepath overrides both; otherwise prefer BOUT.settings.
 
     All other parameters are passed through to `open_hermesdataset`
 
@@ -484,9 +485,15 @@ def open(
 
     ds : xarray.Dataset
     """
+    inputfilepath = kwargs.pop("inputfilepath", None)
+    if inputfilepath is None:
+        settings = os.path.join(path, "BOUT.settings")
+        inputfilepath = (
+            settings if os.path.isfile(settings) else os.path.join(path, "BOUT.inp")
+        )
     return open_hermesdataset(
         datapath=os.path.join(path, "BOUT.dmp.*.nc"),
-        inputfilepath=os.path.join(path, "BOUT.settings"),
+        inputfilepath=inputfilepath,
         **kwargs,
     )
 

@@ -24,9 +24,8 @@ def _integral(ds, field):
 
 def _kinetic(ds, species):
     n = ds["N" + species]
+    positive = n.clip(min=0)
     mass = 1.67262192369e-27 * ds.options[species].evaluate_scalar("AA")
-    if "V" + species in ds:
-        return 0.5 * mass * n * ds["V" + species] ** 2
     if "NV" + species in ds:
         options = ds.options[species]
         floor = (
@@ -34,20 +33,24 @@ def _kinetic(ds, species):
             if "density_floor" in options
             else 1e-7
         ) * ds.metadata["Nnorm"]
-        positive = n.clip(min=0)
         limited = positive + floor * np.exp(-positive / floor)
         velocity = ds["NV" + species] / (mass * limited)
-        return 0.5 * mass * n * velocity**2
+        return 0.5 * mass * positive * velocity**2
+    if "V" + species in ds:
+        return 0.5 * mass * positive * ds["V" + species] ** 2
     return xr.zeros_like(n)
 
 
-def inventory(ds):
+def inventory(ds, *, split_ions=None):
     """Energy [J] and ion particle content, excluding physical guard cells.
 
-    Eion already includes all ion kinetic energy. No discrete operator is
-    reconstructed. Load with SI conversion enabled and keep_yboundaries=False.
+    Eion already includes all ion kinetic energy. With phi, Tion and X guards,
+    also reconstruct ion kinetic energies and the unfloored thermal remainder.
+    Set split_ions=True to require this decomposition, or False to skip it.
+    Load with SI conversion enabled and keep_yboundaries=False.
     The toroidal extent is that of the simulation, including when MZ=1.
     """
+    full = ds
     ds = _domain(ds)
     if ds.Eion.attrs.get("units_type") != "SI":
         raise ValueError("Load with unnormalise=True to obtain SI balances")
@@ -70,6 +73,45 @@ def inventory(ds):
     values["energy"] = (
         values["ion_energy"] + values["electron_thermal"] + values["electron_parallel"]
     )
+    if split_ions is None:
+        split_ions = (
+            "phi" in full
+            and "Tion" in full
+            and full.metadata.get("keep_xboundaries", True)
+            and full.metadata.get("MXG", 0) > 0
+        )
+    if split_ions:
+        from .energy import perpendicular_energy
+
+        values["ion_parallel"] = sum(
+            _integral(ds, _kinetic(ds, ion)) for ion in species["ion_species"]
+        )
+        x = ds.metadata["bout_xdim"]
+        mxg = full.metadata["MXG"]
+        values["ion_perpendicular"] = _integral(
+            ds, perpendicular_energy(full).isel({x: slice(mxg, -mxg)})
+        )
+        values["ion_thermal"] = (
+            values["ion_energy"] - values["ion_parallel"] - values["ion_perpendicular"]
+        )
+        pressure = sum(
+            ds["P" + ion]
+            if "P" + ion in ds
+            else full.Eion.attrs["conversion"]
+            / (ds.metadata["Nnorm"] * ds.metadata["Tnorm"])
+            * ds.Tion
+            * ds["N" + ion].clip(min=0)
+            for ion in species["ion_species"]
+        )
+        values["ion_pressure_thermal"] = _integral(ds, 1.5 * pressure)
+        values["ion_reassembled"] = (
+            values["ion_pressure_thermal"]
+            + values["ion_parallel"]
+            + values["ion_perpendicular"]
+        )
+        values["ion_reconstruction_error"] = (
+            values["ion_reassembled"] - values["ion_energy"]
+        )
     result = xr.Dataset(values)
     for name, field in result.items():
         field.attrs = {"units": "particles" if name.startswith("particles_") else "J"}
@@ -135,6 +177,39 @@ def _polarisation_radial(ds, terms, zero):
     return values
 
 
+def _target_outputs(terms, quantities, zero, *, energy):
+    """Assemble each present target once, including heat and electrical work."""
+    result = xr.Dataset()
+    target_quantities = quantities + (["kinetic_e", "electrical"] if energy else [])
+    for q, term in terms:
+        if q in target_quantities and term.startswith("target_"):
+            result[term] = result.get(term, zero) + terms[q, term]
+            if q == "electrical":
+                result["sheath_electric_" + term.removeprefix("target_")] = terms[
+                    q, term
+                ]
+        elif energy and q.startswith("thermal_") and term.startswith("heat_"):
+            name = "target_" + term.removeprefix("heat_")
+            result[name] = result.get(name, zero) + terms[q, term]
+    # Presence is set by mesh iterators independently of nonzero target flow.
+    for name in list(result):
+        if name.startswith("target_"):
+            side = name.removeprefix("target_")
+            present = zero + sum(
+                value
+                for (q, term), value in terms.items()
+                if q in target_quantities and term == "present_" + side
+            )
+            if not bool((present > 0).any().compute()):
+                result = result.drop_vars(
+                    [name, "sheath_electric_" + side], errors="ignore"
+                )
+    targets = [name for name in result if name.startswith("target_")]
+    if targets:
+        result["sheath_output"] = sum(result[name] for name in targets)
+    return result
+
+
 def balance(ds, quantity="energy", *, derivative="auto"):
     """Input, outward transport, bulk work and content rate as time series.
 
@@ -149,7 +224,7 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     """
     if derivative not in ("auto", "difference", "rhs"):
         raise ValueError("derivative must be auto, difference or rhs")
-    content = inventory(ds)[quantity].compute()
+    content = inventory(ds, split_ions=False)[quantity].compute()
     if bool((content.t.diff("t") <= 0).any()):
         raise ValueError("Balances require strictly increasing output times")
     terms = _terms(ds)
@@ -290,36 +365,7 @@ def balance(ds, quantity="energy", *, derivative="auto"):
     if missing:
         result["residual"] = xr.full_like(content, np.nan)
         result["boundary_residual"] = xr.full_like(content, np.nan)
-    target_quantities = quantities + (
-        ["kinetic_e", "electrical"] if quantity == "energy" else []
-    )
-    for q, term in terms:
-        if q in target_quantities and term.startswith("target_"):
-            result[term] = result.get(term, zero) + terms[q, term]
-            if q == "electrical":
-                result["sheath_electric_" + term.removeprefix("target_")] = terms[
-                    q, term
-                ]
-        elif (
-            quantity == "energy"
-            and q.startswith("thermal_")
-            and term.startswith("heat_")
-        ):
-            name = "target_" + term.removeprefix("heat_")
-            result[name] = result.get(name, zero) + terms[q, term]
-    # Target presence comes from mesh iterators, independently of nonzero flow.
-    for name in list(result):
-        if name.startswith("target_"):
-            side = name.removeprefix("target_")
-            present = zero + sum(
-                value
-                for (q, term), value in terms.items()
-                if q in target_quantities and term == "present_" + side
-            )
-            if not bool((present > 0).any().compute()):
-                result = result.drop_vars(
-                    [name, "sheath_electric_" + side], errors="ignore"
-                )
+    result.update(_target_outputs(terms, quantities, zero, energy=quantity == "energy"))
     for term in sorted({
         term for q, term in terms if q in quantities and term.startswith("out_")
     }):
@@ -328,9 +374,7 @@ def balance(ds, quantity="energy", *, derivative="auto"):
             for (q, name), value in terms.items()
             if q in quantities and name == term
         )
-    targets = [name for name in result if name.startswith("target_")]
-    if targets:
-        result["sheath_output"] = sum(result[name] for name in targets)
+    if "sheath_output" in result:
         result["remaining_output"] = outgoing - result.sheath_output
     if quantity == "energy":
         result.update(_polarisation_radial(ds, terms, zero))

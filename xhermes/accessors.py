@@ -14,10 +14,10 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
     def __init__(self, ds):
         super().__init__(ds)
 
-    def inventory(self):
+    def inventory(self, **kwargs):
         from .balance import inventory
 
-        return inventory(self.data)
+        return inventory(self.data, **kwargs)
 
     def balance(self, quantity="energy", **kwargs):
         from .balance import balance
@@ -70,7 +70,7 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
                 # Un-normalise coordinate, modifying in place
                 self.data[coord] = (
                     self.data[coord] * self.data[coord].attrs["conversion"]
-                )
+                ).assign_attrs(self.data[coord].attrs)
                 self.data[coord].attrs["units_type"] = "SI"
             else:
                 raise ValueError("Unrecognised units_type: " + units_type)

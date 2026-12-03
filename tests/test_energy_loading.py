@@ -5,7 +5,7 @@ import xarray as xr
 from boutdata.data import BoutOptions
 from numpy.testing import assert_allclose
 
-from xhermes.load import open_hermesdataset, species_metadata
+from xhermes.load import open, open_hermesdataset, species_metadata
 
 
 def test_species_without_ion_pressures_and_with_arbitrary_names():
@@ -65,3 +65,15 @@ def test_loader_magnetic_field_conversion_and_singleton_fields(monkeypatch):
     assert_allclose(physical.t, normalised.t / 5)
     assert_allclose(physical.dy, normalised.dy)
     assert physical.Bxy.attrs["units_type"] == "SI"
+    assert physical.dx.attrs["conversion"] == normalised.dx.attrs["conversion"]
+
+
+def test_open_input_fallback_and_override(monkeypatch, tmp_path):
+    monkeypatch.setattr("xhermes.load.open_hermesdataset", lambda **kwargs: kwargs)
+    (tmp_path / "BOUT.inp").touch()
+    assert open(tmp_path)["inputfilepath"] == str(tmp_path / "BOUT.inp")
+    (tmp_path / "BOUT.settings").touch()
+    assert open(tmp_path)["inputfilepath"] == str(tmp_path / "BOUT.settings")
+    assert (
+        open(tmp_path, inputfilepath="explicit.inp")["inputfilepath"] == "explicit.inp"
+    )
