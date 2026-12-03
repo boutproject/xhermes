@@ -3,6 +3,8 @@ __all__ = [
     "inventory",
     "perpendicular_energy",
     "pressure_potential",
+    "field_errors",
+    "convergence_order",
     "power_balance",
     "balance",
     "table",
@@ -23,6 +25,7 @@ from .accessors import HermesDataArrayAccessor, HermesDatasetAccessor
 from .load import HypnotoadGrid, open, open_hermesdataset
 from .balance import balance, inventory, plot_balance, table
 from .energy import perpendicular_energy, pressure_potential
+from .convergence import convergence_order, field_errors
 from .power_balance import power_balance
 from .plotting import plot_grid, plot_selection
 from .selectors import (
