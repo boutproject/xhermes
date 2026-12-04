@@ -1,5 +1,7 @@
 """Six-channel power balance for the closed-core ion-energy turbulence example."""
 
+import warnings
+
 import numpy as np
 import xarray as xr
 
@@ -169,6 +171,172 @@ def interval_balance(native, energy):
     return history, means
 
 
+def _target_labels(ds, targets):
+    """Physical target labels using xhermes's guard-free poloidal indices."""
+    m = ds.metadata
+    ny = ds.sizes[m["bout_ydim"]]
+    topology = m.get("topology", "")
+    native = {"target_lower_y": 0, "target_upper_y": ny - 1}
+    if "single-null" in topology and len(targets) == 2:
+        if "lower" in topology:
+            inner, outer = 0, ny - 1
+        elif "upper" in topology:
+            inner, outer = ny - 1, 0
+        else:
+            raise ValueError(
+                "Target locations require lower/upper single-null topology"
+            )
+        physical = {"Inner divertor target": inner, "Outer divertor target": outer}
+    elif "double-null" in topology and len(targets) == 4:
+        cut = m["ny_inner"]
+        native.update(target_upper_y_inner=cut - 1, target_lower_y_inner=cut)
+        physical = {
+            "Inner lower target": 0,
+            "Outer lower target": ny - 1,
+            "Inner upper target": cut - 1,
+            "Outer upper target": cut,
+        }
+    else:
+        raise ValueError("Target locations require a matching single/double-null mesh")
+    if len(set(physical.values())) != len(targets):
+        raise ValueError("Physical target indices are not distinct")
+    if set(native) != set(targets) or any(i < 0 or i >= ny for i in physical.values()):
+        raise ValueError("Target ledgers do not match physical Y boundaries")
+    return {
+        name: next(t for t in targets if native[t] == index)
+        for name, index in physical.items()
+    }
+
+
+def power_balance_parts(ds, energy, *, target_breakdown="species"):
+    """Signed mean-power segments [W] for the six power_balance channels.
+
+    Pass the energy inventory returned by power_balance. Only scalar ledgers
+    are read again; no 3D fields are reloaded. Targets can be grouped by species
+    (ion/electron energy and electrical work), physical location, or process
+    (advection, additional sheath heat, and electrical work). Electron kinetic
+    export is included in electron energy/advection. Storage uses stored Eion
+    and electron thermal plus parallel kinetic energy, without pressure floors.
+    Return a channel-by-component DataArray; unused row components are zero.
+    """
+    if target_breakdown not in ("species", "location", "process"):
+        raise ValueError("Select target_breakdown=species, location, or process")
+    if ds.metadata.get("keep_yboundaries", False):
+        raise ValueError("Power segments require keep_yboundaries=False")
+    times = np.asarray(energy.t)
+    if len(times) < 2 or not np.isfinite(times).all() or not (np.diff(times) > 0).all():
+        raise ValueError("Require finite, strictly increasing output times")
+    if not np.array_equal(ds.t, times):
+        raise ValueError("Power and energy output times differ")
+    dt = np.diff(times)
+    duration = times[-1] - times[0]
+    ions = species_metadata(ds)["ion_species"]
+    if len(ions) != 1:
+        raise ValueError("Power segments require exactly one ion species")
+    scalar = ds[
+        [
+            n
+            for n, v in ds.items()
+            if v.dims == ("t",) and v.attrs.get("balance_quantity")
+        ]
+    ].load(scheduler="synchronous")
+    terms = _terms(scalar)
+
+    def measured(quantity, term):
+        if (quantity, term) not in terms:
+            raise ValueError(f"Missing measured power ledger: {quantity}:{term}")
+        values = np.asarray(terms[quantity, term])
+        if values.shape != times.shape or not np.isfinite(values).all():
+            raise ValueError(f"Nonfinite or invalid power ledger: {quantity}:{term}")
+        return values
+
+    def mean(power):
+        return float(np.sum((power[:-1] + power[1:]) / 2 * dt) / duration)
+
+    budget = _target_outputs(
+        terms, ["ion_energy", "thermal_e"], xr.zeros_like(scalar.t), energy=True
+    )
+    targets = [n for n in budget if n.startswith("target_")]
+    if len(targets) not in (2, 4):
+        raise ValueError("Require two or four present mesh targets")
+    target_parts = {}
+    for target in targets:
+        heat = "heat_" + target.removeprefix("target_")
+        target_parts[target] = {
+            "Ion enthalpy + parallel kinetic": measured("ion_energy", target),
+            "Electron advected energy": measured("thermal_e", target)
+            + measured("kinetic_e", target),
+            "Additional ion sheath heat": measured("thermal_" + ions[0], heat),
+            "Additional electron sheath heat": measured("thermal_e", heat),
+            "Electrical work": measured("electrical", target),
+        }
+    processes = {
+        name: sum(p[name] for p in target_parts.values())
+        for name in next(iter(target_parts.values()))
+    }
+    if target_breakdown == "species":
+        target_values = {
+            "Ion energy": processes["Ion enthalpy + parallel kinetic"]
+            + processes["Additional ion sheath heat"],
+            "Electron energy": processes["Electron advected energy"]
+            + processes["Additional electron sheath heat"],
+            "Electrical work": processes["Electrical work"],
+        }
+    elif target_breakdown == "location":
+        target_values = {
+            label: sum(target_parts[t].values())
+            for label, t in _target_labels(ds, targets).items()
+        }
+    else:
+        target_values = processes
+    parts = {
+        "input": {
+            "Ion energy": mean(measured("ion_energy", "input")),
+            "Electron energy": mean(measured("thermal_e", "input")),
+        },
+        "targets": {name: -mean(value) for name, value in target_values.items()},
+        "core": {
+            "Core polarisation": -mean(
+                measured("ion_energy", "radial_polarisation_core")
+            )
+        },
+        "outer": {
+            "PF polarisation": -mean(measured("ion_energy", "radial_polarisation_pf")),
+            "SOL polarisation": -mean(
+                measured("ion_energy", "radial_polarisation_outer")
+            ),
+            "Electrical work": -mean(measured("electrical", "perpendicular")),
+        },
+    }
+    stored = energy[["ion_energy", "electron_thermal", "electron_parallel"]].compute()
+    if not np.isfinite(stored.to_array()).all():
+        raise ValueError("Nonfinite energy inventory")
+    parts["storage"] = {}
+    for label, value in (
+        ("Ion energy", stored.ion_energy),
+        ("Electron energy", stored.electron_thermal + stored.electron_parallel),
+    ):
+        parts["storage"][label] = -float(value[-1] - value[0]) / duration
+    parts["imbalance"] = {"Residual": sum(sum(p.values()) for p in parts.values())}
+    components = list(dict.fromkeys(name for p in parts.values() for name in p))
+    return xr.DataArray(
+        [
+            [parts[channel].get(name, 0.0) for name in components]
+            for channel in CHANNEL_LABELS
+        ],
+        dims=("channel", "component"),
+        coords={"channel": list(CHANNEL_LABELS), "component": components},
+        attrs={
+            "units": "W",
+            "long_name": "Signed mean power components",
+            "domain": "simulated",
+            "target_breakdown": target_breakdown,
+            "start_time_s": float(times[0]),
+            "end_time_s": float(times[-1]),
+        },
+    )
+
+
 def power_balance(ds):
     """Return (interval powers, weighted means, energy histories) in SI units.
 
@@ -177,7 +345,11 @@ def power_balance(ds):
     X guards must be retained and Y guards removed. Processes one output at
     a time; only ordinary energy/kinetic fields and scalar ledgers are loaded.
     Target-export discrepancies are returned in attrs and never patched into
-    the balance. Unsupported nonzero boundary channels raise ValueError.
+    the balance. Nonzero closed-domain ExB power warns above the numerical
+    tolerance and aborts above 1000 W for either species or their sum. It stays
+    in the measured energy imbalance, rather than becoming an extra boundary
+    loss. ExB peak magnitudes and signed mean power are returned in attrs.
+    Other unsupported nonzero boundary channels raise ValueError.
     """
     components = _validate_options(ds)
     m = ds.metadata
@@ -214,7 +386,11 @@ def power_balance(ds):
         "ion_target_export_W": 0.0,
         "electron_target_export_W": 0.0,
         "parallel_target_export_W": 0.0,
+        "exb_ion_max_W": 0.0,
+        "exb_electron_max_W": 0.0,
+        "exb_total_max_W": 0.0,
     }
+    exb_warning = False
     targets = None
     closed_terms = [(q, "out_exb") for q in ("ion_energy", "thermal_e")]
     for component, term, reservoirs in (
@@ -277,12 +453,27 @@ def power_balance(ds):
         tolerance = 1e-6 + 1e-10 * scale
         if any(key not in terms for key in closed_terms):
             raise ValueError("Missing closed-boundary power ledgers")
+        exb_values = [terms[q, "out_exb"] for q in ("ion_energy", "thermal_e")]
+        if not all(bool(np.isfinite(v).all()) for v in exb_values):
+            raise ValueError("Nonfinite ExB power ledger")
+        exb_power = sum(exb_values)
+        exb_peaks = [float(abs(v).max()) for v in [*exb_values, exb_power]]
+        peak = max(exb_peaks)
+        if peak > 1000:
+            raise ValueError(
+                f"ExB conservation residual reaches {peak:.6g} W at "
+                f"t={times[i] * 1e3:.6g} ms, exceeding the 1000 W abort threshold"
+            )
+        exb_warning |= peak > tolerance
+        for key, value in zip(
+            ("exb_ion_max_W", "exb_electron_max_W", "exb_total_max_W"), exb_peaks
+        ):
+            mismatches[key] = max(mismatches[key], value)
         for (q, term), value in terms.items():
             if (
                 q in ("ion_energy", "thermal_e")
                 and term
                 in (
-                    "out_exb",
                     "out_diamagnetic",
                     "out_classical",
                     "out_conduction",
@@ -318,11 +509,26 @@ def power_balance(ds):
                 "outer": budget.radial_polarisation_pf
                 + budget.radial_polarisation_outer
                 + budget.out_electric_perpendicular,
+                "out_exb": exb_power,
             })
         )
     energy = xr.concat(energies, dim="t")
     native = xr.concat(budgets, dim="t")
     history, means = interval_balance(native, energy.energy)
+    dt = np.diff(times)
+    exb = np.asarray(native.out_exb)
+    mismatches["exb_mean_W"] = float(np.sum((exb[:-1] + exb[1:]) / 2 * dt) / dt.sum())
+    if exb_warning:
+        warnings.warn(
+            "Nonzero ExB conservation residual in a nominally closed domain: "
+            f"peak |ion|={mismatches['exb_ion_max_W']:.6g} W, "
+            f"|electron|={mismatches['exb_electron_max_W']:.6g} W, "
+            f"|sum|={mismatches['exb_total_max_W']:.6g} W. "
+            "This exceeds the numerical tolerance and remains in the energy "
+            "imbalance. Analysis is allowed up to 1000 W.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     for result in (history, means, energy):
         result.attrs.update(mismatches, targets=targets)
     return history, means, energy

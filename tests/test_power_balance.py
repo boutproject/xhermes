@@ -1,12 +1,20 @@
 """Observable energy and conservation properties, independent of plotting."""
 
+import warnings
+
 import numpy as np
 import pytest
 import xarray as xr
 from numpy.testing import assert_allclose
 from test_balance import dataset
 
-from xhermes import inventory, perpendicular_energy, pressure_potential
+from xhermes import (
+    inventory,
+    perpendicular_energy,
+    power_balance,
+    power_balance_parts,
+    pressure_potential,
+)
 from xhermes.balance import _kinetic, _target_outputs, _terms
 from xhermes.power_balance import interval_balance
 
@@ -145,3 +153,234 @@ def test_target_aggregation_and_interval_mean_identities(targets):
     assert_allclose(broken.outer, history.outer)
     with pytest.raises(ValueError, match="strictly increasing"):
         interval_balance(native.isel(t=[0, 0]), energy.isel(t=[0, 0]))
+
+
+def power_parts_dataset(topology):
+    targets = 4 if "double" in topology else 2
+    ds = dataset(targets=targets).reindex(y=range(12), fill_value=0)
+    ds.metadata.update(topology=topology, ny_inner=6)
+    t = ds.t
+
+    def ledger(q, term, value):
+        ds[q + "_" + term] = (xr.zeros_like(t) + value).assign_attrs(
+            balance_quantity=q, balance_term=term, units_type="SI"
+        )
+
+    ledger("ion_energy", "input", 10 + t)
+    ledger("thermal_e", "input", 8 + 2 * t)
+    for j, side in enumerate(
+        ["lower_y", "upper_y", "lower_y_inner", "upper_y_inner"][:targets]
+    ):
+        weight = j + 1
+        ledger("ion_energy", "target_" + side, weight * (2 + t))
+        ledger("thermal_e", "target_" + side, weight * (3 - 0.2 * t))
+        ledger("kinetic_e", "target_" + side, weight * 0.01 * (1 + t))
+        ledger("electrical", "target_" + side, weight * (-0.4 + 0.3 * t))
+        ledger("thermal_d+", "heat_" + side, 0)
+        ledger("thermal_e", "heat_" + side, weight * 0.7)
+    ledger("ion_energy", "radial_polarisation_core", -(1 + 0.1 * t))
+    ledger("ion_energy", "radial_polarisation_pf", -(2 + 0.1 * t))
+    ledger("ion_energy", "radial_polarisation_outer", 4 + 0.5 * t)
+    ledger("electrical", "perpendicular", 2 - 0.4 * t)
+    energy = xr.Dataset({
+        "ion_energy": 20 + 2 * t,
+        "electron_thermal": 10 - 0.5 * t,
+        "electron_parallel": 0.1 + 0.02 * t,
+    })
+    energy["energy"] = sum(energy.values())
+    return ds, energy
+
+
+@pytest.mark.parametrize(
+    "topology", ["lower-single-null", "upper-single-null", "double-null"]
+)
+def test_power_segments_preserve_totals_signs_weighting_and_target_locations(topology):
+    ds, energy = power_parts_dataset(topology)
+    targets = 4 if "double" in topology else 2
+    weight = targets * (targets + 1) / 2
+    budget = _target_outputs(
+        _terms(ds), ["ion_energy", "thermal_e"], xr.zeros_like(ds.t), energy=True
+    )
+    native = xr.Dataset({
+        "input": ds.ion_energy_input + ds.thermal_e_input,
+        "targets": budget.sheath_output,
+        "core": ds.ion_energy_radial_polarisation_core,
+        "outer": ds.ion_energy_radial_polarisation_pf
+        + ds.ion_energy_radial_polarisation_outer
+        + ds.electrical_perpendicular,
+    })
+    _, means = interval_balance(native, energy.energy)
+    for mode in ["species", "location", "process"]:
+        parts = power_balance_parts(ds, energy, target_breakdown=mode)
+        assert list(parts.channel.values) == list(means)
+        assert_allclose(
+            parts.sum("component"), [float(means[n]) for n in means], atol=1e-13
+        )
+        assert_allclose(parts.sel(channel="input", component="Ion energy"), 11.5)
+        assert_allclose(parts.sel(channel="input", component="Electron energy"), 11)
+        assert_allclose(parts.sel(channel="outer", component="PF polarisation"), 2.15)
+        assert_allclose(parts.sel(channel="outer", component="SOL polarisation"), -4.75)
+        assert_allclose(parts.sel(channel="targets").sum(), -6.975 * weight)
+        assert parts.attrs["units"] == "W"
+        if mode == "species":
+            assert_allclose(
+                parts.sel(channel="targets", component="Ion energy"), -3.5 * weight
+            )
+            assert_allclose(
+                parts.sel(channel="targets", component="Electron energy"),
+                -3.425 * weight,
+            )
+            assert not any("kinetic" in n.lower() for n in parts.component.values)
+        elif mode == "process":
+            assert_allclose(
+                parts.sel(channel="targets", component="Additional ion sheath heat"), 0
+            )
+        else:
+            if "double" in topology:
+                labels = {
+                    "Inner lower target": 1,
+                    "Outer lower target": 2,
+                    "Inner upper target": 4,
+                    "Outer upper target": 3,
+                }
+            elif "lower" in topology:
+                labels = {"Inner divertor target": 1, "Outer divertor target": 2}
+            else:
+                labels = {"Inner divertor target": 2, "Outer divertor target": 1}
+            for label, w in labels.items():
+                assert_allclose(
+                    parts.sel(channel="targets", component=label), -6.975 * w
+                )
+    with pytest.raises(ValueError, match="Missing measured power ledger"):
+        power_balance_parts(ds.drop_vars("electrical_target_upper_y"), energy)
+    bad = ds.copy(deep=True)
+    bad.thermal_e_input.values[1] = np.nan
+    with pytest.raises(ValueError, match="Nonfinite"):
+        power_balance_parts(bad, energy)
+    with pytest.raises(ValueError, match="output times differ"):
+        power_balance_parts(ds, energy.assign_coords(t=energy.t + 0.1))
+
+
+def test_storage_segments_retain_stored_energy_and_combine_electron_kinetic():
+    ds, energy = power_parts_dataset("lower-single-null")
+    energy["ion_thermal"] = -3 + 0.5 * energy.t
+    energy["ion_parallel"] = 10 - energy.t
+    energy["ion_perpendicular"] = 4 + 0.25 * energy.t
+    energy["ion_pressure_thermal"] = xr.zeros_like(energy.t)
+    energy["ion_energy"] = (
+        energy.ion_thermal + energy.ion_parallel + energy.ion_perpendicular
+    )
+    energy["energy"] = (
+        energy.ion_energy + energy.electron_thermal + energy.electron_parallel
+    )
+    parts = power_balance_parts(ds, energy).sel(channel="storage")
+    assert_allclose(parts.sel(component="Ion energy"), 0.25)
+    assert_allclose(parts.sel(component="Electron energy"), 0.48)
+    assert_allclose(parts.sum(), 0.73)
+    assert_allclose(
+        parts.sum(),
+        -float(energy.energy[-1] - energy.energy[0])
+        / float(energy.t[-1] - energy.t[0]),
+    )
+    without_kinetic = power_balance_parts(
+        ds, energy.assign(electron_parallel=xr.zeros_like(energy.t))
+    ).sel(channel="storage")
+    assert_allclose(
+        parts.sel(component="Electron energy")
+        - without_kinetic.sel(component="Electron energy"),
+        -0.02,
+    )
+
+
+def closed_power_dataset():
+    ds = kinetic_dataset()
+    ds.options["hermes:components"] = (
+        "e, d+, evolve_vorticity_ion_energy, polarisation_drift, "
+        "diamagnetic_drift, sheath_boundary"
+    )
+    for key, value in {
+        "evolve_vorticity_ion_energy:radial_boundary": "no_slip_core_zero_current",
+        "evolve_vorticity_ion_energy:core_diamagnetic_face": "surface_mean",
+        "evolve_vorticity_ion_energy:core_reynolds_ac": "closed",
+        "evolve_vorticity_ion_energy:diamagnetic_target_current": "closed",
+        "evolve_vorticity_ion_energy:phi_solver": "fv",
+        "polarisation_drift:implementation": "conservative",
+        "polarisation_drift:chi_solver": "fv",
+        "diamagnetic_drift:form": "divergence",
+        "diamagnetic_drift:radial_boundary": "closed_average",
+        "e:type": "quasineutral, evolve_pressure, evolve_momentum",
+        "d+:type": "evolve_density, evolve_momentum",
+        "e:bndry_flux": "false",
+        "d+:bndry_flux": "false",
+        "e:poloidal_flows": "false",
+        "d+:poloidal_flows": "false",
+    }.items():
+        ds.options[key] = value
+    ds["Vd+"] = xr.zeros_like(ds.Ve).assign_attrs(units_type="SI")
+
+    def ledger(q, term, value=0):
+        ds[q + "_" + term] = (xr.zeros_like(ds.t) + value).assign_attrs(
+            balance_quantity=q, balance_term=term, units_type="SI"
+        )
+
+    for q in ["ion_energy", "thermal_e"]:
+        ledger(q, "out_exb")
+        ledger(q, "out_diamagnetic")
+    for region in ["core", "pf", "outer"]:
+        ledger("ion_energy", "radial_polarisation_" + region)
+    ledger("electrical", "perpendicular")
+    for side in ["lower_y", "upper_y", "lower_y_inner", "upper_y_inner"]:
+        ledger("electrical", "target_" + side)
+        ledger("thermal_d+", "heat_" + side)
+    for channel in ["chi", "reynolds", "viscous", "other"]:
+        for weight in ["phi", "psi_dc", "psi_ac"]:
+            ds[f"wall_power_core_{channel}_{weight}"] = xr.zeros_like(ds.t)
+    return ds
+
+
+def test_exb_warning_abort_and_single_imbalance_contribution():
+    baseline = closed_power_dataset()
+    with warnings.catch_warnings(record=True) as caught:
+        _, reference, _ = power_balance(baseline)
+    assert not caught
+    tiny = baseline.copy(deep=True)
+    tiny.ion_energy_out_exb.values[:] = 1e-9
+    with warnings.catch_warnings(record=True) as caught:
+        power_balance(tiny)
+    assert not caught
+    from xhermes.balance import _integral
+
+    volume = _integral(baseline.isel(x=slice(1, -1)), xr.ones_like(baseline.Eion)).isel(
+        t=0
+    )
+    for ion, electron in [(0.002, 0.003), (-0.002, -0.003), (500, 500)]:
+        ds = baseline.copy(deep=True)
+        ds.ion_energy_out_exb.values[:] = ion
+        ds.thermal_e_out_exb.values[:] = electron
+        # The measured inventory loses (or gains) the supplied ExB power.
+        ds["Eion"] = (ds.Eion - (ion + electron) * ds.t / volume).assign_attrs(
+            ds.Eion.attrs
+        )
+        with pytest.warns(RuntimeWarning, match="ExB conservation residual") as caught:
+            history, means, energy = power_balance(ds)
+        assert len(caught) == 1
+        assert len(history) == 6
+        assert_allclose(
+            means.imbalance - reference.imbalance, ion + electron, atol=1e-10
+        )
+        assert_allclose(means.attrs["exb_mean_W"], ion + electron)
+        assert_allclose(means.attrs["exb_total_max_W"], abs(ion + electron))
+        parts = power_balance_parts(ds, energy)
+        assert_allclose(
+            parts.sum("component"), [float(means[n]) for n in means], atol=1e-10
+        )
+    for ion, electron in [(1001, 0), (600, 500), (1500, -1500)]:
+        ds = baseline.copy(deep=True)
+        ds.ion_energy_out_exb.values[1] = ion
+        ds.thermal_e_out_exb.values[1] = electron
+        with pytest.raises(ValueError, match="1000 W abort threshold"):
+            power_balance(ds)
+    bad = baseline.copy(deep=True)
+    bad.ion_energy_out_exb.values[1] = np.nan
+    with pytest.raises(ValueError, match="Nonfinite ExB"):
+        power_balance(bad)
