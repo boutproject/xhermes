@@ -346,12 +346,12 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
                 raise Exception("P{} not found in dataset (required to calculate diamagnetic velocities)")
             
             charge_sign = math.copysign(1, self.data.options[species]['charge']) # getting the sign of the charge for the diamagnetic direction
-            pressure = self.data['P' + species]
-            density = self.data['N' + species]
+            pressure = self.data['P' + species].bout.to_field_aligned()  # Check we actually need to do this
+            density = self.data['N' + species].bout.to_field_aligned()   # Check this is necessary for density too
 
             # Set direction_y to aligned to make ddy() work
             # TODO: Find out why this is necessary - is the coordinate system as expected in Hermes-3?
-            pressure.attrs["direction_y"] = "Aligned"
+            # pressure.attrs["direction_y"] = "Aligned"
 
             p_ddx = pressure.bout.ddx() 
             p_ddy = pressure.bout.ddy() 
@@ -381,14 +381,14 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
                 self.data['V_dia_{}_{}'.format(i, species)] = vi
 
         # Compute ExB velocities
-        potential = self.data['phi']
+        potential = self.data['phi'].bout.to_field_aligned()   # Check we actually need to do this
 
         # adding the g11, g22, g33, normalisations for the derivatives in the gradients. pretty sure these are the gij not the g_ij
         # 29/0/2026 - do not need it, check eqn 178 of the BOUT++ docs; these normalisations are absorbed into the g_ij's in the V_ExB expression
 
         # Set direction_y to aligned to make ddy() work
         # TODO: Find out why this is necessary - is the coordinate system as expected in Hermes-3?
-        potential.attrs["direction_y"] = "Aligned"
+        # potential.attrs["direction_y"] = "Aligned"
 
         phi_ddx = -potential.bout.ddx() # this is Ex. No need for any conversion
         phi_ddy = -potential.bout.ddy() # this is Ey
