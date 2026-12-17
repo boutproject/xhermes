@@ -11,10 +11,12 @@ __all__ = [
     "plot_grid",
     "plot_region",
     "plot_rz_grid",
+    "interpolate_restart",
 ]
 from .accessors import HermesDataArrayAccessor, HermesDatasetAccessor
 from .load import HypnotoadGrid, open, open_hermesdataset
 from .plotting import plot_grid, plot_selection
+from .restart import interpolate_restart
 from .selectors import (
     selector_2d,
     selector_poloidal,

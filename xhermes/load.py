@@ -1,10 +1,14 @@
 import os
+from pathlib import Path
 
 import numpy as np
 import re
+import xarray as xr
 from netCDF4 import Dataset as ncDataset
 from xbout import open_boutdataset
+from xbout.load import _resolve_gridfilepath_from_options
 from xbout.region import _get_topology
+from xbout.utils import _add_attrs_to_var
 
 from xhermes.selectors import selector_2d, selector_poloidal, selector_radial
 
@@ -53,6 +57,11 @@ def open_hermesdataset(
         ds.metadata["keep_yboundaries"] = kwargs["keep_yboundaries"]
     else:
         ds.metadata["keep_yboundaries"] = False  # Default
+
+    # The twist-shift angle is needed to interpolate 3D variables along the magnetic
+    # field in the core (see interpolate_parallel), but xBOUT does not load it
+    if ds.attrs.get("geometry") == "toroidal" and "ShiftAngle" not in ds:
+        ds = _add_shift_angle(ds, kwargs.get("gridfilepath"))
 
     # Normalisation
     meta = ds.attrs["metadata"]
@@ -394,6 +403,66 @@ def open_hermesdataset(
     # Put back into dataset
     ds.attrs["metadata"] = meta
 
+    return ds
+
+
+def _add_shift_angle(ds, gridfilepath):
+    """
+    Add the twist-shift angle of the closed flux surfaces, ShiftAngle, from the grid
+    file to the Dataset as a coordinate. The Dataset is returned unchanged if the grid
+    file does not contain ShiftAngle.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Dataset opened by xBOUT
+    gridfilepath : str, pathlib.Path, xarray.Dataset or None
+        The gridfilepath argument passed to xBOUT
+    """
+    if gridfilepath is None:
+        return ds
+
+    if isinstance(gridfilepath, xr.Dataset):
+        if "ShiftAngle" not in gridfilepath:
+            return ds
+        shift_angle = np.asarray(gridfilepath["ShiftAngle"].values, dtype=float)
+    else:
+        path = Path(gridfilepath)
+        if path.is_dir() and ds.attrs.get("options") is not None:
+            # Grid file name given in the options, relative to gridfilepath
+            try:
+                path = Path(_resolve_gridfilepath_from_options(path, ds.options))
+            except (KeyError, TypeError, ValueError):
+                return ds
+        if not path.is_file():
+            return ds
+        with ncDataset(path, "r") as grid:
+            if "ShiftAngle" not in grid.variables:
+                return ds
+            shift_angle = np.ma.filled(
+                np.ma.asarray(grid["ShiftAngle"][:], dtype=float), np.nan
+            )
+
+    xdim = ds.metadata.get("bout_xdim", "x")
+    mxg = ds.metadata.get("MXG", 2)
+    nx = ds.sizes[xdim]
+    if shift_angle.ndim != 1:
+        return ds
+    if mxg > 0 and len(shift_angle) == nx + 2 * mxg:
+        # Grid includes x-guard cells which were not loaded
+        shift_angle = shift_angle[mxg:-mxg]
+    if len(shift_angle) != nx:
+        return ds
+
+    ds = ds.assign_coords(ShiftAngle=(xdim, shift_angle))
+    ds["ShiftAngle"].attrs.update({
+        "units_type": "SI",
+        "units": "radian",
+        "conversion": 1,
+        "standard_name": "twist-shift angle",
+        "long_name": "Change in zShift around a closed flux surface",
+    })
+    _add_attrs_to_var(ds, "ShiftAngle")
     return ds
 
 

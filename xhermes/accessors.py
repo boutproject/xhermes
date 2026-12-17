@@ -2,6 +2,10 @@ import numpy as np
 from xarray import register_dataarray_accessor, register_dataset_accessor
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
 
+from .interpolation import (
+    interpolate_parallel_dataarray,
+    interpolate_parallel_dataset,
+)
 from .selectors import _select_region, selector_poloidal, selector_radial
 
 
@@ -37,6 +41,67 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         """
         return _select_region(
             self.data, radial_region, poloidal_region, custom_selection
+        )
+
+    def interpolate_parallel(
+        self,
+        variables,
+        *,
+        n=None,
+        toroidal_points=None,
+        method="cubic",
+        target_values="guards",
+    ):
+        """
+        Interpolate in the parallel direction to get higher poloidal resolution
+        versions of a subset of variables.
+
+        Hermes-3 version of xBOUT's ``interpolate_parallel``, for simulations in
+        tokamak geometry. See ``da.hermes.interpolate_parallel()`` for how it differs
+        from the xBOUT version.
+
+        Variables which do not depend on the poloidal direction are copied to the
+        result. The geometry variables calculated by ``extract_2d_tokamak_geometry``
+        (``dv``, ``dr``, ``hthe``, ``dpol``, ``dtor``, ``x_idx``, ``y_idx``) are
+        recalculated on the fine grid rather than interpolated, using ``J``, ``Bpxy``
+        and ``g_33`` from the Dataset.
+
+        The result is computed lazily, but it is n times bigger than the original
+        variables, so it is best to select only the variables that are needed. The
+        toroidal_points argument can also be used to reduce memory use.
+
+        Parameters
+        ----------
+        variables : str or sequence of str or ...
+            The names of the variables to interpolate. Pass ``...`` to interpolate all
+            variables in the Dataset.
+        n : int, optional
+            The factor to increase the poloidal resolution by. Defaults to
+            ``ds.bout.fine_interpolation_factor``, which is 8 unless changed.
+        toroidal_points : int or sequence of int, optional
+            If int, the number of toroidal points to output, applying a stride in the
+            toroidal direction to save memory. If a sequence of int, the toroidal
+            indices to output.
+        method : str, optional
+            The interpolation method, see ``da.hermes.interpolate_parallel()``.
+            Default is "cubic".
+        target_values : {"guards", "hold"}, optional
+            How the cells next to the targets are filled, see
+            ``da.hermes.interpolate_parallel()``. Default is "guards".
+
+        Returns
+        -------
+        xarray.Dataset
+            A new Dataset containing the interpolated variables, with the metadata and
+            regions of the fine grid.
+        """
+        return interpolate_parallel_dataset(
+            self.data,
+            variables,
+            n=n,
+            toroidal_points=toroidal_points,
+            method=method,
+            target_values=target_values,
         )
 
     def unnormalise(self):
@@ -352,6 +417,91 @@ class HermesDataArrayAccessor(BoutDataArrayAccessor):
         """
         return _select_region(
             self.data, radial_region, poloidal_region, custom_selection
+        )
+
+    def interpolate_parallel(
+        self,
+        region=None,
+        *,
+        n=None,
+        toroidal_points=None,
+        method="cubic",
+        target_values="guards",
+        return_dataset=False,
+    ):
+        """
+        Interpolate in the parallel direction to get a higher poloidal resolution
+        version of the variable.
+
+        Hermes-3 version of xBOUT's ``interpolate_parallel``, for simulations in
+        tokamak geometry (loaded with ``geometry="toroidal"`` and a grid file).
+        Differences from the xBOUT version:
+
+        - Each flux tube is interpolated in one piece, from target to target or all
+          the way around the core, so the result is smooth across the region
+          boundaries at the X-points.
+        - 3D variables are interpolated along the magnetic field everywhere. This
+          includes the branch cut of the closed flux surfaces, where zShift jumps by
+          ``ShiftAngle``. ``xhermes.open()`` loads ``ShiftAngle`` from the grid file;
+          if it is missing the jump is estimated, with a warning.
+        - The cell corners are calculated for the fine grid, so polygon plots of the
+          result (e.g. ``animate2d``) work.
+        - Values are not extrapolated beyond the final cell centres towards the
+          targets, see ``target_values``.
+        - The xHermes metadata (``nyg``, ``jyseps1_1g``, ...) are updated for the
+          fine grid.
+
+        Interpolate 3D variables before selecting a toroidal angle, so that the
+        interpolation follows the magnetic field.
+
+        Parameters
+        ----------
+        region : str, optional
+            By default, return the whole grid. If the name of a region is passed,
+            return only that region.
+        n : int, optional
+            The factor to increase the poloidal resolution by. Defaults to
+            ``ds.bout.fine_interpolation_factor``, which is 8 unless changed.
+        toroidal_points : int or sequence of int, optional
+            If int, the number of toroidal points to output, applying a stride in the
+            toroidal direction to save memory. If a sequence of int, the toroidal
+            indices to output.
+        method : str, optional
+            The interpolation method along the magnetic field:
+
+            - "cubic" (default): cubic spline, as in xBOUT
+            - "linear", "quadratic": linear or quadratic spline
+            - "pchip", "makima", "akima": piecewise cubic methods which do not
+              overshoot at sharp gradients, so for example densities stay positive
+            - "nearest": the value of the original cell
+        target_values : {"guards", "hold"}, optional
+            How the fine cells between the final cell centre and a target are filled.
+
+            - "guards" (default): interpolate to the target value given by the y-guard
+              cells. Hermes-3 boundary conditions (e.g. the sheath) set the first
+              guard cell so that its average with the final cell is the target value.
+              This needs the y-guard cells, i.e. data loaded with
+              ``keep_yboundaries=True``; otherwise "hold" is used. Any y-guard cells
+              in the result are set with the same convention.
+            - "hold": hold the value of the final cell constant up to the target.
+        return_dataset : bool, optional
+            If True, return a Dataset containing the variable instead of a DataArray.
+
+        Returns
+        -------
+        xarray.DataArray
+            A new DataArray with n times more cells in the poloidal direction,
+            computed lazily with Dask. Its coordinates, metadata and regions are those
+            of the fine grid. If return_dataset=True, a Dataset containing it.
+        """
+        return interpolate_parallel_dataarray(
+            self.data,
+            region,
+            n=n,
+            toroidal_points=toroidal_points,
+            method=method,
+            target_values=target_values,
+            return_dataset=return_dataset,
         )
 
     def unnormalise(self):
