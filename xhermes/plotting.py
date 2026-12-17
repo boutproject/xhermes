@@ -1,8 +1,14 @@
 import matplotlib as mpl
+from matplotlib import animation
 import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon
+from matplotlib.collections import PatchCollection
+from matplotlib.widgets import Slider
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 import numpy as np
+import xbout
 
-from .selectors import selector_2d
+from .selectors import selector_2d, get_sepx_coords
 
 
 def plot_selection(
@@ -142,17 +148,19 @@ def plot_grid(
 
     ax.set_title(title)
 
-    cmap = mpl.colors.ListedColormap([
-        "white",
-        "coral",
-        "limegreen",
-        "skyblue",
-        "violet",
-        "navy",
-        "grey",
-        "darkslategrey",
-        "deeppink",
-    ])
+    cmap = mpl.colors.ListedColormap(
+        [
+            "white",
+            "coral",
+            "limegreen",
+            "skyblue",
+            "violet",
+            "navy",
+            "grey",
+            "darkslategrey",
+            "deeppink",
+        ]
+    )
     norm = mpl.colors.BoundaryNorm(np.arange(-0.5, cmap.N + 0.5, 1), cmap.N)
 
     if plot_regions and plot_region_boundaries:
@@ -227,8 +235,7 @@ def plot_grid(
         for i in range(Nx):
             for j in range(Ny):
                 p = mpl.patches.Polygon(
-                    np
-                    .concatenate((cell_r[i][j][tuple(idx)], cell_z[i][j][tuple(idx)]))
+                    np.concatenate((cell_r[i][j][tuple(idx)], cell_z[i][j][tuple(idx)]))
                     .reshape(2, 5)
                     .T,
                     fill=False,
@@ -431,3 +438,223 @@ def plot_grid(
         ax.set_ylim(ylim)
 
     return ax
+
+
+def animate2d(da, savepath=None, fps=10, separatrix=True, cbar: bool = True, **kwargs):
+
+    if "ax" not in kwargs.keys():
+        fig, ax = plt.subplots(figsize=(4, 6), dpi=120)
+        kwargs["ax"] = ax
+
+    # TODO: Add a better separatrix plotting routine that tracaes along cell corners, not cell centres
+    if separatrix:
+        # xbout.plotting.utils.plot_separatrices(da, ax)
+        try:
+            sepx_R, sepx_Z = get_sepx_coords(da)
+            ax.plot(sepx_R, sepx_Z,color="gray",linestyle="--",linewidth=1.0)
+        except AttributeError:
+            pass
+
+    if set(da.dims) == set(["t", "x", "theta"]):
+        slider = plot2d_polygon_with_time_slider(
+            da, savepath=savepath, fps=fps, cbar=cbar, **kwargs
+        )
+        return slider
+    elif set(da.dims) == set(["x", "theta"]):
+        # Extract some grid information
+        rm = np.stack(
+            [
+                da.Rxy_lower_left_corners,
+                da.Rxy_upper_left_corners,
+                da.Rxy_upper_right_corners,
+                da.Rxy_lower_right_corners,
+            ]
+        ).transpose(1, 2, 0)
+        zm = np.stack(
+            [
+                da.Zxy_lower_left_corners,
+                da.Zxy_upper_left_corners,
+                da.Zxy_upper_right_corners,
+                da.Zxy_lower_right_corners,
+            ]
+        ).transpose(1, 2, 0)
+        nx = rm.shape[0]
+        ny = rm.shape[1]
+        p = plot2d_polygon(da.values, rm, zm, nx, ny, **kwargs)
+
+        if cbar:
+            try:
+                cbar_label = da.name + " [" + da.attrs.get("units", "") + "]"
+            except:
+                cbar_label = ""
+            fig.colorbar(p, ax=ax, label=cbar_label)
+        
+        return None
+    else:
+        raise ValueError(
+            "Input da must have either dimensions (t, x, theta) or (x, theta)"
+        )
+
+
+def plot2d_polygon(
+    vals,
+    rm,
+    zm,
+    nx,
+    ny,
+    ax=None,
+    vmin: float = None,
+    vmax: float = None,
+    cmap="magma",
+    logscale: bool = False,
+    lw: float = 0.0,
+    linthresh: float = 1.0,
+    xlim: None | list = None,
+    ylim: None | list = None
+):
+    """2D polygon plot in poloidal geometry. This is an alternative to xbout.polygon. Input da is assumed to contain only two dimensions: R and Z"""
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(4, 6), dpi=120)
+    else:
+        fig = ax.get_figure()
+    ax.set_aspect("equal")
+
+    # TODO: Include option to plot separatrix, targets, etc as in plot_grid()
+
+    if vmin is None:
+        vmin = np.min(vals)
+    if vmax is None:
+        vmax = np.max(vals)
+
+    patches = []
+    for iy in np.arange(0, ny):
+        for ix in np.arange(0, nx):
+            rcol = rm[ix, iy, :]
+            zcol = zm[ix, iy, :]
+            polygon = Polygon(np.column_stack((rcol, zcol)))
+            patches.append(polygon)
+
+    patch_vals = vals.transpose().flatten()
+
+    if logscale:
+        if vmin < 0:
+            norm = mpl.colors.SymLogNorm(vmin=vmin, vmax=vmax, linthresh=linthresh)
+        elif vmin == 0:
+            vmin = 1e-4 * vmax
+            norm = mpl.colors.LogNorm(vmin=vmin, vmax=vmax)
+        else:
+            norm = mpl.colors.LogNorm(vmin=vmin, vmax=vmax)
+    else:
+        norm = mpl.colors.Normalize(vmin=vmin, vmax=vmax)
+    if lw != 0.0:
+        edgecolor = "black"
+        antialiased = True 
+    else:
+        edgecolor = "none"
+        antialiased = False
+    p = PatchCollection(
+        patches,
+        norm=norm,
+        cmap=cmap,
+        edgecolor=edgecolor,
+        linewidth=lw,
+        antialiased=antialiased,
+    )
+
+    p.set_array(np.array(patch_vals))
+
+    ax.add_collection(p)
+    ax.autoscale_view()
+
+    if xlim is not None:
+        ax.set_xlim(xlim)
+    if ylim is not None:
+        ax.set_ylim(ylim)
+
+    return p
+
+
+def plot2d_polygon_with_time_slider(da, savepath=None, fps=10, cbar=True, **kwargs):
+    """2D polygon plot in poloidal geometry with a time slider. Input da is assumed to contain three dimensions: t, R and Z"""
+    # Extract some grid information
+    rm = np.stack(
+        [
+            da.Rxy_lower_left_corners,
+            da.Rxy_upper_left_corners,
+            da.Rxy_upper_right_corners,
+            da.Rxy_lower_right_corners,
+        ]
+    ).transpose(1, 2, 0)
+    zm = np.stack(
+        [
+            da.Zxy_lower_left_corners,
+            da.Zxy_upper_left_corners,
+            da.Zxy_upper_right_corners,
+            da.Zxy_lower_right_corners,
+        ]
+    ).transpose(1, 2, 0)
+    nx = rm.shape[0]
+    ny = rm.shape[1]
+
+    all_vals = da.values
+
+    if "vmin" not in kwargs.keys():
+        kwargs["vmin"]=np.min(all_vals)
+    if "vmax" not in kwargs.keys():
+        kwargs["vmax"]=np.max(all_vals)
+
+    ax = kwargs["ax"]
+    fig = ax.get_figure()
+
+    p = plot2d_polygon(
+        all_vals[0, :, :],
+        rm,
+        zm,
+        nx,
+        ny,
+        **kwargs,
+    )
+    p = [p]
+
+    if cbar:
+        try:
+            cbar_label = da.name + " [" + da.attrs.get("units", "") + "]"
+        except:
+            cbar_label = ""
+        fig.colorbar(p[0], ax=ax, label=cbar_label)
+
+
+    def update_patch_values(time):
+        timestep = np.argmin(np.abs((da.t.values-da.t.values[0]) - time / 1e6))
+        p[0].remove()
+        p[0].set_array(all_vals[timestep, :, :].transpose().flatten())
+        ax.add_collection(p[0])
+        if savepath is not None:
+            ax.set_title(r"timestep = {:.1f} $\mu$s".format(time))
+
+        return p
+
+    if savepath is not None:
+        anim = animation.FuncAnimation(
+            fig,
+            update_patch_values,
+            frames=(da.t.values-da.t.values[0]) * 1e6,
+        )
+        anim.save(savepath, fps=fps)
+        plt.show()
+        return anim
+
+    else:
+        ax_time_slider = fig.add_axes([0.2, 0.05, 0.55, 0.03])
+        time_slider = Slider(
+            ax=ax_time_slider,
+            label=r"Time [$\mu$s]",
+            valmin=1e6 * (da.t.values-da.t.values[0]).min(),
+            valmax=1e6 * (da.t.values-da.t.values[0]).max(),
+            valinit=1e6 * (da.t.values-da.t.values[0]).min(),
+            valstep=1e6 * (da.t.values-da.t.values[0]),
+        )
+        time_slider.on_changed(update_patch_values)
+
+        return time_slider

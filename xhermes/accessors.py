@@ -1,5 +1,5 @@
 import numpy as np
-from xarray import register_dataarray_accessor, register_dataset_accessor
+from xarray import register_dataarray_accessor, register_dataset_accessor, DataArray
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
 
 from .interpolation import (
@@ -7,6 +7,7 @@ from .interpolation import (
     interpolate_parallel_dataset,
 )
 from .selectors import _select_region, selector_poloidal, selector_radial
+from .plotting import animate2d, plot_grid
 
 
 @register_dataset_accessor("hermes")
@@ -174,31 +175,37 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         ds = ds.swap_dims({"y": "pos"})
         ds.coords["pos"].attrs = ds.coords["y"].attrs
 
-        ds["pos"].attrs.update({
-            "conversion": 1,
-            "units": "m",
-            "standard_name": "parallel position",
-            "long_name": "Parallel connection length",
-        })
+        ds["pos"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m",
+                "standard_name": "parallel position",
+                "long_name": "Parallel connection length",
+            }
+        )
 
         # Derive and append metadata for the cross-sectional area
         # and volume. The conversions are 1 because the derivation
         # is from already-normalised parameters
         ds["da"] = ds.dx * ds.dz * ds.J / np.sqrt(ds.g_22)
-        ds["da"].attrs.update({
-            "conversion": 1,
-            "units": "m2",
-            "standard_name": "cross-sectional area",
-            "long_name": "Cell parallel cross-sectional area",
-        })
+        ds["da"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m2",
+                "standard_name": "cross-sectional area",
+                "long_name": "Cell parallel cross-sectional area",
+            }
+        )
 
         ds["dv"] = ds.J * ds.dx * ds.dy * ds.dz
-        ds["dv"].attrs.update({
-            "conversion": 1,
-            "units": "m3",
-            "standard_name": "cell volume",
-            "long_name": "Cell Volume",
-        })
+        ds["dv"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m3",
+                "standard_name": "cell volume",
+                "long_name": "Cell Volume",
+            }
+        )
 
         return ds
 
@@ -312,60 +319,99 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             ["x", "theta"],
             ds["dx"].data * ds["dy"].data * ds["dz"].data * ds["J"].data,
         )
-        ds["dv"].attrs.update({
-            "conversion": 1,
-            "units": "m3",
-            "standard_name": "cell volume",
-            "long_name": "Cell volume",
-            "source": "xHermes",
-        })
+        ds["dv"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m3",
+                "standard_name": "cell volume",
+                "long_name": "Cell volume",
+                "source": "xHermes",
+            }
+        )
 
         # Cell areas in real space - comes from Jacobian
         # Note: can be calculated from flux space or real space coordinates:
         # dV = (hthe/Bpol) * (R*Bpol*dr) * dy*2pi = hthe * dy * dr * 2pi * R
         ds["dr"] = (["x", "theta"], ds.dx.data / (ds.R.data * ds.Bpxy.data))
-        ds["dr"].attrs.update({
-            "conversion": 1,
-            "units": "m",
-            "standard_name": "radial cell length",
-            "long_name": "Length of cell in the radial direction",
-            "source": "xHermes",
-        })
+        ds["dr"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m",
+                "standard_name": "radial cell length",
+                "long_name": "Length of cell in the radial direction",
+                "source": "xHermes",
+            }
+        )
 
         ds["hthe"] = (["x", "theta"], ds["J"].data * ds["Bpxy"].data)  # h_theta
-        ds["hthe"].attrs.update({
-            "conversion": 1,
-            "units": "m/radian",
-            "standard_name": "h_theta: poloidal arc cell length per radian",
-            "long_name": "h_theta: poloidal arc cell length per radian",
-            "source": "xHermes",
-        })
+        ds["hthe"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m/radian",
+                "standard_name": "h_theta: poloidal arc cell length per radian",
+                "long_name": "h_theta: poloidal arc cell length per radian",
+                "source": "xHermes",
+            }
+        )
 
         ds["dpol"] = (
             ["x", "theta"],
             ds["dy"].data * ds["hthe"].data,
         )  # Poloidal cell length
-        ds["dpol"].attrs.update({
-            "conversion": 1,
-            "units": "m",
-            "standard_name": "Poloidal cell length",
-            "long_name": "Poloidal cell length",
-            "source": "xHermes",
-        })
+        ds["dpol"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m",
+                "standard_name": "Poloidal cell length",
+                "long_name": "Poloidal cell length",
+                "source": "xHermes",
+            }
+        )
 
         ds["dtor"] = (
             ["x", "theta"],
             ds["dz"].data * np.sqrt(ds["g_33"].data),
         )  # Toroidal cell length
-        ds["dtor"].attrs.update({
-            "conversion": 1,
-            "units": "m",
-            "standard_name": "Toroidal cell length",
-            "long_name": "Toroidal cell length",
-            "source": "xHermes",
-        })
+        ds["dtor"].attrs.update(
+            {
+                "conversion": 1,
+                "units": "m",
+                "standard_name": "Toroidal cell length",
+                "long_name": "Toroidal cell length",
+                "source": "xHermes",
+            }
+        )
 
         return ds
+
+    def plot_grid(self, **kwargs):
+        """
+        Plot the grid of the dataset
+
+        Parameters
+        ----------
+        **kwargs : dict
+            Additional keyword arguments to pass to xhermes.plotting.plot_grid.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure object containing the grid plot.
+        """
+        return plot_grid(self.data, **kwargs)
+
+    def plot_pol_gridslice(self, idx):
+
+        self.data["v"] = DataArray(np.zeros((len(self.data.x),len(self.data.theta))), coords=(self.data.x, self.data.theta))
+        self.data.v.loc[dict(x=idx)] = 1
+        animate2d(self.data.v, separatrix=False, cmap="gray_r", lw=0.01, cbar=False)
+
+    def plot_rad_gridslice(self, idx):
+
+        self.data["v"] = DataArray(np.zeros((len(self.data.x),len(self.data.theta))), coords=(self.data.x, self.data.theta))
+        theta_sel = self.data.theta.isel(theta=idx)
+        self.data.v.loc[dict(theta=theta_sel)] = 1
+        animate2d(self.data.v, separatrix=False, cmap="gray_r", lw=0.01, cbar=False)
 
 
 @register_dataarray_accessor("hermes")
@@ -521,3 +567,45 @@ class HermesDataArrayAccessor(BoutDataArrayAccessor):
             self.data *= self.data.attrs["conversion"]
             self.data.attrs["units_type"] = "SI"
         return self
+
+    def plot_grid(self, **kwargs):
+        """
+        Plot the grid of the dataset
+
+        Parameters
+        ----------
+        **kwargs : dict
+            Additional keyword arguments to pass to xhermes.plotting.plot_grid.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure object containing the grid plot.
+        """
+        return plot_grid(self.data, **kwargs)
+
+    def animate2d(self, savepath=None, fps=10, separatrix=True, cbar=True, **kwargs):
+        """Explore a variable by plotting in 2D poloidal geometry, with sliders for time and toroidal angle if they exist."""
+        s = animate2d(self.data, savepath=savepath, fps=fps, separatrix=separatrix, cbar=cbar, **kwargs)
+        return s
+
+    def plot_pol_gridslice(self, idx):
+
+        v = 0 * self.data
+        if "t" in self.data.dims:
+                v = v.isel(t=0)
+        if "zeta" in self.data.dims:
+                    v = v.isel(zeta=0)
+        v.loc[dict(x=idx)] = 1
+        animate2d(v, separatrix=False, cmap="gray_r", lw=0.01, cbar=False)
+
+    def plot_rad_gridslice(self, idx):
+
+        v = 0 * self.data
+        if "t" in self.data.dims:
+            v = v.isel(t=0)
+        if "zeta" in self.data.dims:
+            v = v.isel(zeta=0)
+        theta_sel = self.data.theta.isel(theta=idx)
+        v.loc[dict(theta=theta_sel)] = 1
+        animate2d(v, separatrix=False, cmap="gray_r", lw=0.01, cbar=False)
