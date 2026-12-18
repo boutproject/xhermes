@@ -347,7 +347,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         g_23 = self.data["g_23"]
         g_33 = self.data["g_33"]
 
-
         qe = 1.602e-19  # Elementary charge [C]
 
         # Compute species diamagnetic velocities: v_dia = (-grad(p) x B) / (q * n * B^2)
@@ -410,7 +409,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         v_ExB_x = (E_y * g_23 - E_z * g_22) / g_22  # [Wb/s]
         v_ExB_y = (E_z * g_12 - E_x * g_23) / g_22  # [rad/s]
         v_ExB_z = (E_x * g_22 - E_y * g_12) / g_22  # [rad/s]
-
 
         # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
         V_ExB_r = v_ExB_x / np.sqrt(g11)
