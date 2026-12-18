@@ -341,16 +341,12 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         J = self.data["J"]
         g11 = self.data["g11"]
         g12 = self.data["g12"]
-        g_11 = self.data["g_11"]
         g_12 = self.data["g_12"]
         g_13 = self.data["g_13"]
         g_22 = self.data["g_22"]
         g_23 = self.data["g_23"]
         g_33 = self.data["g_33"]
 
-        # ex_magnitude = np.sqrt(g_11)
-        # ey_magnitude = np.sqrt(g_22)
-        # ez_magnitude = np.sqrt(g_33)
 
         qe = 1.602e-19  # Elementary charge [C]
 
@@ -382,13 +378,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             v_dia_x = -(p_ddy * g_23 - p_ddz * g_22) / denom  # [Wb/s]
             v_dia_y = -(p_ddz * g_12 - p_ddx * g_23) / denom  # [rad/s]
             v_dia_z = -(p_ddx * g_22 - p_ddy * g_12) / denom  # [rad/s]
-
-            # # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
-            # # Note these basis vectors are not orthogonal; y-component is non-zero
-            # # because poloidal direction requires toroidal (z) + parallel (y) components
-            # V_dia_x = v_dia_x * ex_magnitude
-            # V_dia_y = v_dia_y * ey_magnitude
-            # V_dia_z = v_dia_z * ez_magnitude
 
             # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
             V_dia_r = v_dia_x / np.sqrt(g11)
@@ -422,12 +411,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         v_ExB_y = (E_z * g_12 - E_x * g_23) / g_22  # [rad/s]
         v_ExB_z = (E_x * g_22 - E_y * g_12) / g_22  # [rad/s]
 
-        # # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
-        # # Note these basis vectors are not orthogonal; y-component is non-zero
-        # # because poloidal direction requires toroidal (z) + parallel (y) components
-        # V_ExB_x = v_ExB_x * ex_magnitude
-        # V_ExB_y = v_ExB_y * ey_magnitude
-        # V_ExB_z = v_ExB_z * ez_magnitude
 
         # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
         V_ExB_r = v_ExB_x / np.sqrt(g11)
