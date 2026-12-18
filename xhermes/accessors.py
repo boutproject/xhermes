@@ -314,9 +314,8 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
     def calculate_perpendicular_velocity(self):
         """
-        Calculate species diamagnetic velocities and the ExB velocity in both
-        curvilinear basis-scaled (x, y, z) and physical orthonormal
-        (r, theta, zeta) = (radial, poloidal, toroidal) coordinates [m / s].
+        Calculate species diamagnetic velocities and the ExB velocity in 
+        (r, theta, zeta) coordinates [m / s].
         """
         if "phi" not in self.data:
             raise KeyError(
