@@ -1,4 +1,5 @@
 import numpy as np
+import math
 from xarray import register_dataarray_accessor, register_dataset_accessor
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
 
@@ -301,6 +302,131 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         })
 
         return ds
+
+    def calculate_radial_E_field(self):
+        """Calculates local radial electric field"""
+        if "radial_E" not in self.data:
+            E_x = -self.data["phi"].bout.ddx() * np.sqrt(
+                self.data["g11"]
+            )  # need the R B_pol to normalise the gradient to real space.
+            E_x.attrs["standard_name"] = "radial E field"
+            E_x.attrs["long_name"] = "radial electric field"
+            E_x.attrs["units"] = "V m^-1"
+            self.data["radial_E"] = E_x
+
+    def calculate_perpendicular_velocity(self):
+        """
+        Calculate species diamagnetic velocities and the ExB velocity in
+        (r, theta, zeta) coordinates [m / s].
+        Note that we assume sigma_B_pol = 1 always here, as in Hypnotoad currently.
+        """
+        if "phi" not in self.data:
+            raise KeyError(
+                "phi not found in dataset (required to calculate ExB velocity)"
+            )
+        if self.data["phi"].attrs.get("units_type") == "hermes":
+            raise RuntimeError(
+                "Dataset must be unnormalised to SI units (call ds.hermes.unnormalise()) "
+                "before calling calculate_perpendicular_velocity()."
+            )
+
+        # Get charged species
+        all_species = self.data.metadata["species"]
+        charged_species = []
+        for species in all_species:
+            if "charge" in self.data.options[species]:
+                if self.data.options[species]["charge"] != 0:
+                    charged_species.append(species)
+
+        # Get geometric factors
+        J = self.data["J"]
+        g11 = self.data["g11"]
+        g12 = self.data["g12"]
+        g_12 = self.data["g_12"]
+        g_13 = self.data["g_13"]
+        g_22 = self.data["g_22"]
+        g_23 = self.data["g_23"]
+        g_33 = self.data["g_33"]
+
+        qe = 1.602e-19  # Elementary charge [C]
+
+        # Compute species diamagnetic velocities: v_dia = (-grad(p) x B) / (q * n * B^2)
+        for species in charged_species:
+            if "P" + species not in self.data:
+                raise KeyError(
+                    f"P{species} not found in dataset (required to calculate diamagnetic velocities)"
+                )
+            if "N" + species not in self.data:
+                raise KeyError(
+                    f"N{species} not found in dataset (required to calculate diamagnetic velocities)"
+                )
+
+            q_s = self.data.options[species]["charge"] * qe
+            pressure = self.data["P" + species]
+            density = self.data["N" + species]
+
+            # Shifted-metric derivatives: ddx and ddz in Standard coordinates,
+            # ddy in field-aligned coordinates and transformed back to Standard.
+            p_ddx = pressure.bout.ddx()
+            p_ddy = pressure.bout.to_field_aligned().bout.ddy()
+            p_ddy.attrs["direction_y"] = "Aligned"
+            p_ddy = p_ddy.bout.from_field_aligned()
+            p_ddz = pressure.bout.ddz()
+
+            # Contravariant components (v^x, v^y, v^z)
+            denom = q_s * density * g_22
+            v_dia_x = -(p_ddy * g_23 - p_ddz * g_22) / denom  # [Wb/s]
+            v_dia_y = -(p_ddz * g_12 - p_ddx * g_23) / denom  # [rad/s]
+            v_dia_z = -(p_ddx * g_22 - p_ddy * g_12) / denom  # [rad/s]
+
+            # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
+            V_dia_r = v_dia_x / np.sqrt(g11)
+            V_dia_theta = (J / np.sqrt(g11 * g_33)) * (g11 * v_dia_y - g12 * v_dia_x)
+            V_dia_zeta = (g_13 * v_dia_x + g_23 * v_dia_y + g_33 * v_dia_z) / np.sqrt(
+                g_33
+            )
+
+            for i, vi in [
+                ("r", V_dia_r),
+                ("theta", V_dia_theta),
+                ("zeta", V_dia_zeta),
+            ]:
+                vi.attrs["long_name"] = f"{i} diamagnetic velocity ({species})"
+                vi.attrs["standard_name"] = f"{i} diamagnetic velocity"
+                vi.attrs["conversion"] = 1
+                vi.attrs["units"] = "m / s"
+                vi.attrs["units_type"] = "SI"
+                self.data[f"V{species}_dia_{i}"] = vi
+
+        # Compute ExB velocities: v_ExB = (E x B) / B^2, with E = -grad(phi)
+        phi = self.data["phi"]
+        E_x = -phi.bout.ddx()
+        E_y = -phi.bout.to_field_aligned().bout.ddy()
+        E_y.attrs["direction_y"] = "Aligned"
+        E_y = E_y.bout.from_field_aligned()
+        E_z = -phi.bout.ddz()
+
+        # Contravariant components (v^x, v^y, v^z)
+        v_ExB_x = (E_y * g_23 - E_z * g_22) / g_22  # [Wb/s]
+        v_ExB_y = (E_z * g_12 - E_x * g_23) / g_22  # [rad/s]
+        v_ExB_z = (E_x * g_22 - E_y * g_12) / g_22  # [rad/s]
+
+        # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
+        V_ExB_r = v_ExB_x / np.sqrt(g11)
+        V_ExB_theta = (J / np.sqrt(g11 * g_33)) * (g11 * v_ExB_y - g12 * v_ExB_x)
+        V_ExB_zeta = (g_13 * v_ExB_x + g_23 * v_ExB_y + g_33 * v_ExB_z) / np.sqrt(g_33)
+
+        for i, vi in [
+            ("r", V_ExB_r),
+            ("theta", V_ExB_theta),
+            ("zeta", V_ExB_zeta),
+        ]:
+            vi.attrs["long_name"] = f"{i} ExB velocity"
+            vi.attrs["standard_name"] = f"{i} ExB velocity"
+            vi.attrs["conversion"] = 1
+            vi.attrs["units"] = "m / s"
+            vi.attrs["units_type"] = "SI"
+            self.data[f"V_ExB_{i}"] = vi
 
 
 @register_dataarray_accessor("hermes")
