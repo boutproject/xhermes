@@ -442,12 +442,9 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         # Get charged species
         all_species = self.data.metadata["species"]
         charged_species = []
-        if self.data.options is not None:
-            for species in all_species:
-                if (
-                    species in self.data.options
-                    and self.data.options[species].get("charge", 0) != 0
-                ):
+        for species in all_species:
+            if "charge" in self.data.options[species]:
+                if self.data.options[species]["charge"] != 0:
                     charged_species.append(species)
 
         # Get geometric factors
@@ -485,9 +482,9 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             # Shifted-metric derivatives: ddx and ddz in Standard coordinates,
             # ddy in field-aligned coordinates and transformed back to Standard.
             p_ddx = pressure.bout.ddx()
-            p_ddy = (
-                pressure.bout.to_field_aligned().bout.ddy().bout.from_field_aligned()
-            )
+            p_ddy = pressure.bout.to_field_aligned().bout.ddy()
+            p_ddy.attrs["direction_y"] = "Aligned"
+            p_ddy = p_ddy.bout.from_field_aligned()
             p_ddz = pressure.bout.ddz()
 
             # Contravariant components (v^x, v^y, v^z)
@@ -513,9 +510,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             )
 
             for i, vi in [
-                ("x", V_dia_x),
-                ("y", V_dia_y),
-                ("z", V_dia_z),
                 ("r", V_dia_r),
                 ("theta", V_dia_theta),
                 ("zeta", V_dia_zeta),
@@ -530,7 +524,9 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         # Compute ExB velocities: v_ExB = (E x B) / B^2, with E = -grad(phi)
         phi = self.data["phi"]
         E_x = -phi.bout.ddx()
-        E_y = -phi.bout.to_field_aligned().bout.ddy().bout.from_field_aligned()
+        E_y = -phi.bout.to_field_aligned().bout.ddy()
+        E_y.attrs["direction_y"] = "Aligned"
+        E_y = E_y.bout.from_field_aligned()
         E_z = -phi.bout.ddz()
 
         # Contravariant components (v^x, v^y, v^z)
@@ -555,9 +551,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         ) 
 
         for i, vi in [
-            ("x", V_ExB_x),
-            ("y", V_ExB_y),
-            ("z", V_ExB_z),
             ("r", V_ExB_r),
             ("theta", V_ExB_theta),
             ("zeta", V_ExB_zeta),
