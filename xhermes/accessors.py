@@ -314,110 +314,150 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
     def calculate_perpendicular_velocity(self):
         """
-        Calcualtes the perpendicular velocity of the particular species, 
-        with a diamagnetic component and an ExB component species_list 
-        is list of species, ie 'd','e',etc.
+        Calculate species diamagnetic velocities and the ExB velocity in both
+        curvilinear basis-scaled (x, y, z) and physical orthonormal
+        (r, theta, zeta) = (radial, poloidal, toroidal) coordinates [m / s].
         """
+        if "phi" not in self.data:
+            raise KeyError(
+                "phi not found in dataset (required to calculate ExB velocity)"
+            )
+        if self.data["phi"].attrs.get("units_type") == "hermes":
+            raise RuntimeError(
+                "Dataset must be unnormalised to SI units (call ds.hermes.unnormalise()) "
+                "before calling calculate_perpendicular_velocity()."
+            )
 
         # Get charged species
-        all_species = self.data.metadata['species']
+        all_species = self.data.metadata["species"]
         charged_species = []
-        for species in all_species:
-            if "charge" in self.data.options[species]:
-                charged_species.append(species)
+        if self.data.options is not None:
+            for species in all_species:
+                if (
+                    species in self.data.options
+                    and self.data.options[species].get("charge", 0) != 0
+                ):
+                    charged_species.append(species)
 
-        # Get geometric factors    
-        g_12 = self.data['g_12']
-        g_22 = self.data['g_22']
-        g_23 = self.data['g_23']
-        g_11 = self.data['g_11']
-        g_33 = self.data['g_33']
-        g22 = self.data['g22']
-        g23 = self.data['g23']
-        nu_shift = np.sqrt(g23**2) / g22
+        # Get geometric factors
+        J = self.data["J"]
+        g11 = self.data["g11"]
+        g12 = self.data["g12"]
+        g_11 = self.data["g_11"]
+        g_12 = self.data["g_12"]
+        g_13 = self.data["g_13"]
+        g_22 = self.data["g_22"]
+        g_23 = self.data["g_23"]
+        g_33 = self.data["g_33"]
+
         ex_magnitude = np.sqrt(g_11)
-        ey_magnitude = np.sqrt(g_22 + 2 * nu_shift * g_23 + nu_shift**2 * g_33)
+        ey_magnitude = np.sqrt(g_22)
         ez_magnitude = np.sqrt(g_33)
 
-        # Compute species diamagnetic velocities
+        qe = 1.602e-19  # Elementary charge [C]
+
+        # Compute species diamagnetic velocities: v_dia = (-grad(p) x B) / (q * n * B^2)
         for species in charged_species:
-
             if "P" + species not in self.data:
-                raise Exception("P{} not found in dataset (required to calculate diamagnetic velocities)")
-            
-            charge_sign = math.copysign(1, self.data.options[species]['charge']) # getting the sign of the charge for the diamagnetic direction
-            pressure = self.data['P' + species].bout.to_field_aligned()  # Check we actually need to do this
-            density = self.data['N' + species].bout.to_field_aligned()   # Check this is necessary for density too
+                raise KeyError(
+                    f"P{species} not found in dataset (required to calculate diamagnetic velocities)"
+                )
+            if "N" + species not in self.data:
+                raise KeyError(
+                    f"N{species} not found in dataset (required to calculate diamagnetic velocities)"
+                )
 
-            # Set direction_y to aligned to make ddy() work
-            # TODO: Find out why this is necessary - is the coordinate system as expected in Hermes-3?
-            # pressure.attrs["direction_y"] = "Aligned"
+            q_s = self.data.options[species]["charge"] * qe
+            pressure = self.data["P" + species]
+            density = self.data["N" + species]
 
-            p_ddx = pressure.bout.ddx() 
-            p_ddy = pressure.bout.ddy() 
-            p_ddz = pressure.bout.ddz() 
+            # Shifted-metric derivatives: ddx and ddz in Standard coordinates,
+            # ddy in field-aligned coordinates and transformed back to Standard.
+            p_ddx = pressure.bout.ddx()
+            p_ddy = (
+                pressure.bout.to_field_aligned().bout.ddy().bout.from_field_aligned()
+            )
+            p_ddz = pressure.bout.ddz()
 
-            # this is -ve because ExB and diamagnetic need to oppose, and one document says this way, another says the other way, idk what's correct
-            V_dia_x = -(charge_sign * (p_ddy * g_23 - p_ddz * g_22) / (density *  1.602e-19 * g_22 )) * ex_magnitude
-            V_dia_y = -(charge_sign * (p_ddz * g_12 - p_ddx * g_23) / (density *  1.602e-19 * g_22 )) * ey_magnitude
-            V_dia_z = -(charge_sign * (p_ddx * g_22 - p_ddy * g_12) / (density *  1.602e-19 * g_22 )) * ez_magnitude
+            # Contravariant components (v^x, v^y, v^z)
+            denom = q_s * density * g_22
+            v_dia_x = -(p_ddy * g_23 - p_ddz * g_22) / denom            # [Wb/s]
+            v_dia_y = -(p_ddz * g_12 - p_ddx * g_23) / denom            # [rad/s]
+            v_dia_z = -(p_ddx * g_22 - p_ddy * g_12) / denom            # [rad/s]
 
-            sigma_B_pol = 1 # this should be the sigma-b-pol, check what the way to get this is.
-    
-            V_dia_r = V_dia_x * sigma_B_pol
-            V_dia_theta = V_dia_y * np.sqrt(1/(g22 * g_22))
-            V_dia_zeta = V_dia_y * (g_23/np.sqrt(g_22 * g_33)) + V_dia_z
+            # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
+            # Note these basis vectors are not orthogonal; y-component is non-zero
+            # because poloidal direction requires toroidal (z) + parallel (y) components
+            V_dia_x = v_dia_x * ex_magnitude   
+            V_dia_y = v_dia_y * ey_magnitude   
+            V_dia_z = v_dia_z * ez_magnitude 
 
-            for i, vi in [("x", V_dia_x), 
-                          ("y", V_dia_y), 
-                          ("z", V_dia_z),
-                          ("r", V_dia_r), 
-                          ("theta", V_dia_theta), 
-                          ("zeta", V_dia_zeta)]:
-                vi.attrs['long_name'] = '{} diamagnetic velocity'.format(i)
-                vi.attrs['standard_name'] = '{} diamagnetic velocity'.format(i)
-                vi.attrs['conversion'] = 1
-                vi.attrs['units'] = 'm / s'
-                self.data['V_dia_{}_{}'.format(i, species)] = vi
+            # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
+            V_dia_r = v_dia_x / np.sqrt(g11)  
+            V_dia_theta = (J / np.sqrt(g11 * g_33)) * ( 
+                g11 * v_dia_y - g12 * v_dia_x
+            )                                                           
+            V_dia_zeta = (g_13 * v_dia_x + g_23 * v_dia_y + g_33 * v_dia_z) / np.sqrt(
+                g_33
+            )
 
-        # Compute ExB velocities
-        potential = self.data['phi'].bout.to_field_aligned()   # Check we actually need to do this
+            for i, vi in [
+                ("x", V_dia_x),
+                ("y", V_dia_y),
+                ("z", V_dia_z),
+                ("r", V_dia_r),
+                ("theta", V_dia_theta),
+                ("zeta", V_dia_zeta),
+            ]:
+                vi.attrs["long_name"] = f"{i} diamagnetic velocity ({species})"
+                vi.attrs["standard_name"] = f"{i} diamagnetic velocity"
+                vi.attrs["conversion"] = 1
+                vi.attrs["units"] = "m / s"
+                vi.attrs["units_type"] = "SI"
+                self.data[f"V{species}_dia_{i}"] = vi
 
-        # adding the g11, g22, g33, normalisations for the derivatives in the gradients. pretty sure these are the gij not the g_ij
-        # 29/0/2026 - do not need it, check eqn 178 of the BOUT++ docs; these normalisations are absorbed into the g_ij's in the V_ExB expression
+        # Compute ExB velocities: v_ExB = (E x B) / B^2, with E = -grad(phi)
+        phi = self.data["phi"]
+        E_x = -phi.bout.ddx()
+        E_y = -phi.bout.to_field_aligned().bout.ddy().bout.from_field_aligned()
+        E_z = -phi.bout.ddz()
 
-        # Set direction_y to aligned to make ddy() work
-        # TODO: Find out why this is necessary - is the coordinate system as expected in Hermes-3?
-        # potential.attrs["direction_y"] = "Aligned"
+        # Contravariant components (v^x, v^y, v^z)
+        v_ExB_x = (E_y * g_23 - E_z * g_22) / g_22  # [Wb/s]
+        v_ExB_y = (E_z * g_12 - E_x * g_23) / g_22  # [rad/s]
+        v_ExB_z = (E_x * g_22 - E_y * g_12) / g_22  # [rad/s]
 
-        phi_ddx = -potential.bout.ddx() # this is Ex. No need for any conversion
-        phi_ddy = -potential.bout.ddy() # this is Ey
-        phi_ddz = -potential.bout.ddz() # this is Ez
+        # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
+        # Note these basis vectors are not orthogonal; y-component is non-zero
+        # because poloidal direction requires toroidal (z) + parallel (y) components
+        V_ExB_x = v_ExB_x * ex_magnitude 
+        V_ExB_y = v_ExB_y * ey_magnitude 
+        V_ExB_z = v_ExB_z * ez_magnitude 
 
-        # Don't need to convert units because xHermes does it for me
-        # -ve in front to be consistent with documentation from the BOUT++ manual : v_ExB = ExB/B**2
-        V_ExB_x = ((phi_ddy * g_23 - phi_ddz * g_22) / (g_22)) * ex_magnitude
-        V_ExB_y = ((phi_ddz * g_12 - phi_ddx * g_23) / (g_22)) * ey_magnitude
-        V_ExB_z = ((phi_ddx * g_22 - phi_ddy * g_12) / (g_22)) * ez_magnitude
+        # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
+        V_ExB_r = v_ExB_x / np.sqrt(g11) 
+        V_ExB_theta = (J / np.sqrt(g11 * g_33)) * (
+            g11 * v_ExB_y - g12 * v_ExB_x
+        )  
+        V_ExB_zeta = (g_13 * v_ExB_x + g_23 * v_ExB_y + g_33 * v_ExB_z) / np.sqrt(
+            g_33
+        ) 
 
-        sigma_B_pol = 1 # this should be the sigma-b-pol, check what the way to get this is.
-        
-        V_ExB_r = V_ExB_x * sigma_B_pol
-        V_ExB_theta = V_ExB_y * np.sqrt(1/(g22 * g_22))
-        V_ExB_zeta = V_ExB_y * (g_23/np.sqrt(g_22 * g_33)) + V_ExB_z
-
-        for i, vi in [("x", V_ExB_x), 
-                      ("y", V_ExB_y), 
-                      ("z", V_ExB_z),
-                      ("r", V_ExB_r),
-                      ("theta", V_ExB_theta), 
-                      ("zeta", V_ExB_zeta)]:
-            vi.attrs['long_name'] = '{} ExB velocity'.format(i)
-            vi.attrs['standard_name'] = '{} ExB velocity'.format(i)
-            vi.attrs['conversion'] = 1
-            vi.attrs['units'] = 'm / s'
-            self.data['V_ExB_{}_{}'.format(i, species)] = vi
-                
+        for i, vi in [
+            ("x", V_ExB_x),
+            ("y", V_ExB_y),
+            ("z", V_ExB_z),
+            ("r", V_ExB_r),
+            ("theta", V_ExB_theta),
+            ("zeta", V_ExB_zeta),
+        ]:
+            vi.attrs["long_name"] = f"{i} ExB velocity"
+            vi.attrs["standard_name"] = f"{i} ExB velocity"
+            vi.attrs["conversion"] = 1
+            vi.attrs["units"] = "m / s"
+            vi.attrs["units_type"] = "SI"
+            self.data[f"V_ExB_{i}"] = vi
+               
 @register_dataarray_accessor("hermes")
 class HermesDataArrayAccessor(BoutDataArrayAccessor):
     """
