@@ -417,7 +417,9 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
     def calculate_radial_E_field(self):
         """Calculates local radial electric field"""
         if "radial_E" not in self.data:
-            E_x = -self.data["phi"].bout.ddx() * np.sqrt(self.data['g11']) # need the R B_pol to normalise the gradient to real space. 
+            E_x = -self.data["phi"].bout.ddx() * np.sqrt(
+                self.data["g11"]
+            )  # need the R B_pol to normalise the gradient to real space.
             E_x.attrs["standard_name"] = "radial E field"
             E_x.attrs["long_name"] = "radial electric field"
             E_x.attrs["units"] = "V m^-1"
@@ -425,9 +427,8 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
     def calculate_perpendicular_velocity(self):
         """
-        Calculate species diamagnetic velocities and the ExB velocity in both
-        curvilinear basis-scaled (x, y, z) and physical orthonormal
-        (r, theta, zeta) = (radial, poloidal, toroidal) coordinates [m / s].
+        Calculate species diamagnetic velocities and the ExB velocity in
+        (r, theta, zeta) coordinates [m / s].
         """
         if "phi" not in self.data:
             raise KeyError(
@@ -451,16 +452,11 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         J = self.data["J"]
         g11 = self.data["g11"]
         g12 = self.data["g12"]
-        g_11 = self.data["g_11"]
         g_12 = self.data["g_12"]
         g_13 = self.data["g_13"]
         g_22 = self.data["g_22"]
         g_23 = self.data["g_23"]
         g_33 = self.data["g_33"]
-
-        ex_magnitude = np.sqrt(g_11)
-        ey_magnitude = np.sqrt(g_22)
-        ez_magnitude = np.sqrt(g_33)
 
         qe = 1.602e-19  # Elementary charge [C]
 
@@ -489,22 +485,13 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
             # Contravariant components (v^x, v^y, v^z)
             denom = q_s * density * g_22
-            v_dia_x = -(p_ddy * g_23 - p_ddz * g_22) / denom            # [Wb/s]
-            v_dia_y = -(p_ddz * g_12 - p_ddx * g_23) / denom            # [rad/s]
-            v_dia_z = -(p_ddx * g_22 - p_ddy * g_12) / denom            # [rad/s]
-
-            # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
-            # Note these basis vectors are not orthogonal; y-component is non-zero
-            # because poloidal direction requires toroidal (z) + parallel (y) components
-            V_dia_x = v_dia_x * ex_magnitude   
-            V_dia_y = v_dia_y * ey_magnitude   
-            V_dia_z = v_dia_z * ez_magnitude 
+            v_dia_x = -(p_ddy * g_23 - p_ddz * g_22) / denom  # [Wb/s]
+            v_dia_y = -(p_ddz * g_12 - p_ddx * g_23) / denom  # [rad/s]
+            v_dia_z = -(p_ddx * g_22 - p_ddy * g_12) / denom  # [rad/s]
 
             # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
-            V_dia_r = v_dia_x / np.sqrt(g11)  
-            V_dia_theta = (J / np.sqrt(g11 * g_33)) * ( 
-                g11 * v_dia_y - g12 * v_dia_x
-            )                                                           
+            V_dia_r = v_dia_x / np.sqrt(g11)
+            V_dia_theta = (J / np.sqrt(g11 * g_33)) * (g11 * v_dia_y - g12 * v_dia_x)
             V_dia_zeta = (g_13 * v_dia_x + g_23 * v_dia_y + g_33 * v_dia_z) / np.sqrt(
                 g_33
             )
@@ -534,21 +521,10 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         v_ExB_y = (E_z * g_12 - E_x * g_23) / g_22  # [rad/s]
         v_ExB_z = (E_x * g_22 - E_y * g_12) / g_22  # [rad/s]
 
-        # Basis-scaled components along (e_x, e_y, e_z) (units [m/s])
-        # Note these basis vectors are not orthogonal; y-component is non-zero
-        # because poloidal direction requires toroidal (z) + parallel (y) components
-        V_ExB_x = v_ExB_x * ex_magnitude 
-        V_ExB_y = v_ExB_y * ey_magnitude 
-        V_ExB_z = v_ExB_z * ez_magnitude 
-
         # Orthonormal (radial, poloidal, toroidal) components (units [m/s])
-        V_ExB_r = v_ExB_x / np.sqrt(g11) 
-        V_ExB_theta = (J / np.sqrt(g11 * g_33)) * (
-            g11 * v_ExB_y - g12 * v_ExB_x
-        )  
-        V_ExB_zeta = (g_13 * v_ExB_x + g_23 * v_ExB_y + g_33 * v_ExB_z) / np.sqrt(
-            g_33
-        ) 
+        V_ExB_r = v_ExB_x / np.sqrt(g11)
+        V_ExB_theta = (J / np.sqrt(g11 * g_33)) * (g11 * v_ExB_y - g12 * v_ExB_x)
+        V_ExB_zeta = (g_13 * v_ExB_x + g_23 * v_ExB_y + g_33 * v_ExB_z) / np.sqrt(g_33)
 
         for i, vi in [
             ("r", V_ExB_r),
@@ -561,7 +537,8 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             vi.attrs["units"] = "m / s"
             vi.attrs["units_type"] = "SI"
             self.data[f"V_ExB_{i}"] = vi
-               
+
+
 @register_dataarray_accessor("hermes")
 class HermesDataArrayAccessor(BoutDataArrayAccessor):
     """
