@@ -399,9 +399,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             )
 
             for i, vi in [
-                ("x", V_dia_x),
-                ("y", V_dia_y),
-                ("z", V_dia_z),
                 ("r", V_dia_r),
                 ("theta", V_dia_theta),
                 ("zeta", V_dia_zeta),
@@ -443,9 +440,6 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         ) 
 
         for i, vi in [
-            ("x", V_ExB_x),
-            ("y", V_ExB_y),
-            ("z", V_ExB_z),
             ("r", V_ExB_r),
             ("theta", V_ExB_theta),
             ("zeta", V_ExB_zeta),
