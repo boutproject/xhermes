@@ -318,6 +318,7 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         """
         Calculate species diamagnetic velocities and the ExB velocity in
         (r, theta, zeta) coordinates [m / s].
+        Note that we assume sigma_B_pol = 1 always here, as in Hypnotoad currently.
         """
         if "phi" not in self.data:
             raise KeyError(
